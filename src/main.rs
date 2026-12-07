@@ -1,5 +1,5 @@
 pub mod bot;
-use bot::search;
+use bot::{search};
 use chess::{Board, ChessMove};
 use std::str::FromStr;
 
@@ -12,8 +12,6 @@ fn main() {
     board.make_move(move_, &mut chess_board);
 
     println!("Hello, world!");
-    println!("Eval depth 1: {}", search(chess_board, 1));
-    println!("Eval depth 2: {}", search(chess_board, 2));
-    println!("Eval depth 3: {}", search(chess_board, 3));
     println!("Eval depth 4: {}", search(chess_board, 4));
+    println!("Eval depth 5: {}", search(chess_board, 5));
 }
