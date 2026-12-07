@@ -57,21 +57,22 @@ fn evaluate(board: Board) -> i32 {
 
 fn search_core(board: Board, depth: u8, mut alpha: i32, mut beta: i32) -> i32 {
     let board_color: Color = board.side_to_move();
+    let status: BoardStatus = board.status();
+
+    if status == BoardStatus::Checkmate {
+        if board_color == Color::White {
+            return MIN_EVAL;
+        } else {
+            return MAX_EVAL;
+        }
+    } else if status == BoardStatus::Stalemate {
+        // Stalemate
+        return 0;
+    }
+
     if depth == 0 {
         // Leaf node. Evaluate position.
-        let status: BoardStatus = board.status();
-        if status == BoardStatus::Ongoing {
-            return evaluate(board);
-        } else if status == BoardStatus::Checkmate {
-            if board_color == Color::White {
-                return MIN_EVAL;
-            } else {
-                return MAX_EVAL;
-            }
-        } else {
-            // Stalemate
-            return 0;
-        }
+        return evaluate(board);
     }
 
     let mut moves: MoveGen = MoveGen::new_legal(&board);
