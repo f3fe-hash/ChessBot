@@ -40,6 +40,15 @@ pub struct SearchStats {
     pub nodes_searched: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchInfo {
+    pub depth: u8,
+    pub score: i32,
+    pub nodes_searched: u64,
+    pub best_move: ChessMove,
+    pub pv: Vec<ChessMove>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct TranspositionTableEntry {
     eval: i32,
@@ -53,6 +62,7 @@ struct TranspositionTableEntry {
 pub struct ChessBot {
     transposition_table: CacheTable<TranspositionTableEntry>,
     board: Board,
+    game_history: Vec<u64>,
     last_search_stats: SearchStats,
 }
 
@@ -71,6 +81,7 @@ pub fn create_chess_bot() -> ChessBot {
     ChessBot {
         transposition_table: tt,
         board: Board::default(),
+        game_history: Vec::new(),
         last_search_stats: SearchStats::default(),
     }
 }
@@ -152,6 +163,8 @@ impl ChessBot {
         extensions_left: u8,
     ) -> i32 {
         let mut nodes_searched = 0;
+        let mut repetitions_found = 0;
+        let mut history = self.search_history();
         Self::search_core_until(
             self,
             depth,
@@ -161,8 +174,20 @@ impl ChessBot {
             extensions_left,
             None,
             &mut nodes_searched,
+            &mut history,
+            &mut repetitions_found,
         )
         .expect("an unlimited search cannot time out")
+    }
+
+    fn search_history(&self) -> Vec<u64> {
+        let mut history = self.game_history.clone();
+        let current_hash = self.board.get_hash();
+        if history.last() != Some(&current_hash) {
+            history.clear();
+            history.push(current_hash);
+        }
+        history
     }
 
     fn search_core_until(
@@ -174,6 +199,8 @@ impl ChessBot {
         extensions_left: u8,
         deadline: Option<Instant>,
         nodes_searched: &mut u64,
+        history: &mut Vec<u64>,
+        repetitions_found: &mut u64,
     ) -> Option<i32> {
         *nodes_searched += 1;
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
@@ -183,6 +210,11 @@ impl ChessBot {
         let alpha_original = alpha;
         let beta_original = beta;
         let zobrist = self.board.get_hash();
+        if history.iter().filter(|&&hash| hash == zobrist).count() >= 3 {
+            *repetitions_found += 1;
+            return Some(0);
+        }
+
         let tt_entry: Option<TranspositionTableEntry> = self.transposition_table.get(zobrist);
 
         if let Some(tt_entry) = tt_entry {
@@ -254,6 +286,8 @@ impl ChessBot {
         let mut moves: Vec<ChessMove> = moves.collect();
         moves = self.sort_moves(moves); // Sort moves for more efficient alpha-beta pruning.
 
+        let repetitions_before_children = *repetitions_found;
+
         // Iterate through all child positions.
         for legal_move in moves {
             // Search the child-node
@@ -264,6 +298,7 @@ impl ChessBot {
             let mut child_board = Board::default();
             self.board.make_move(legal_move, &mut child_board);
             self.board = child_board;
+            history.push(child_board.get_hash());
 
             let eval = Self::search_core_until(
                 self,
@@ -274,8 +309,11 @@ impl ChessBot {
                 extensions_left - extensions_used,
                 deadline,
                 nodes_searched,
+                history,
+                repetitions_found,
             );
 
+            history.pop();
             self.board = original;
             let eval = eval?;
 
@@ -323,7 +361,7 @@ impl ChessBot {
                 || (depth == entry.eval_depth
                     && (entry.bound != TTBound::Exact || bound == TTBound::Exact))
         });
-        if should_replace {
+        if should_replace && *repetitions_found == repetitions_before_children {
             self.transposition_table.add(
                 zobrist,
                 TranspositionTableEntry {
@@ -339,32 +377,107 @@ impl ChessBot {
         Some(best_eval)
     }
 
+    fn principal_variation(&self, mut board: Board, max_plies: u8) -> Vec<ChessMove> {
+        let mut pv = Vec::new();
+        for _ in 0..max_plies {
+            let Some(entry) = self.transposition_table.get(board.get_hash()) else {
+                break;
+            };
+            if !MoveGen::new_legal(&board).any(|legal_move| legal_move == entry.best_move) {
+                break;
+            }
+
+            pv.push(entry.best_move);
+            let mut next_board = Board::default();
+            board.make_move(entry.best_move, &mut next_board);
+            board = next_board;
+        }
+        pv
+    }
+
     pub fn search(&mut self, board: Board, depth: u8) -> i32 {
         self.board = board;
         Self::search_core(self, depth, MIN_EVAL, MAX_EVAL, 0, MAX_DEPTH_EXTENSIONS)
     }
 
+    pub fn set_game_history(&mut self, history: &[Board]) {
+        self.game_history = history.iter().map(Board::get_hash).collect();
+    }
+
     pub fn search_best_move(&mut self, board: Board, depth: u8) -> ChessMove {
+        self.search_best_move_with_info(board, depth, |_| true)
+    }
+
+    pub fn search_best_move_with_info<F>(
+        &mut self,
+        board: Board,
+        depth: u8,
+        mut on_info: F,
+    ) -> ChessMove
+    where
+        F: FnMut(SearchInfo) -> bool,
+    {
+        self.last_search_stats = SearchStats::default();
         let Some(fallback_move) = MoveGen::new_legal(&board).next() else {
             return ChessMove::default();
         };
-        if depth == 0 {
-            return fallback_move;
+
+        let mut best_move = fallback_move;
+        let mut nodes_searched = 0;
+        let mut repetitions_found = 0;
+        for current_depth in 1..=depth {
+            self.board = board;
+            let mut history = self.search_history();
+            let score = Self::search_core_until(
+                self,
+                current_depth,
+                MIN_EVAL,
+                MAX_EVAL,
+                0,
+                MAX_DEPTH_EXTENSIONS,
+                None,
+                &mut nodes_searched,
+                &mut history,
+                &mut repetitions_found,
+            )
+            .expect("an unlimited search cannot time out");
+
+            if let Some(entry) = self.transposition_table.get(board.get_hash())
+                && MoveGen::new_legal(&board).any(|legal_move| legal_move == entry.best_move)
+            {
+                best_move = entry.best_move;
+            }
+
+            self.last_search_stats.completed_depth = current_depth;
+            if !on_info(SearchInfo {
+                depth: current_depth,
+                score,
+                nodes_searched,
+                best_move,
+                pv: self
+                    .principal_variation(board, current_depth.saturating_add(MAX_DEPTH_EXTENSIONS)),
+            }) {
+                break;
+            }
         }
 
-        self.board = board;
-        Self::search_core(self, depth, MIN_EVAL, MAX_EVAL, 0, MAX_DEPTH_EXTENSIONS);
-
-        self.transposition_table
-            .get(board.get_hash())
-            .map(|entry| entry.best_move)
-            .filter(|best_move| {
-                MoveGen::new_legal(&board).any(|legal_move| legal_move == *best_move)
-            })
-            .unwrap_or(fallback_move)
+        self.last_search_stats.nodes_searched = nodes_searched;
+        best_move
     }
 
     pub fn search_moves(&mut self, board: Board, timelimit_ms: u32) -> ChessMove {
+        self.search_moves_with_info(board, timelimit_ms, |_| true)
+    }
+
+    pub fn search_moves_with_info<F>(
+        &mut self,
+        board: Board,
+        timelimit_ms: u32,
+        mut on_info: F,
+    ) -> ChessMove
+    where
+        F: FnMut(SearchInfo) -> bool,
+    {
         self.last_search_stats = SearchStats::default();
         let legal_moves: Vec<ChessMove> = MoveGen::new_legal(&board).collect();
         let Some(mut best_move) = legal_moves.first().copied() else {
@@ -374,9 +487,11 @@ impl ChessBot {
         let deadline = Instant::now() + Duration::from_millis(timelimit_ms.into());
         let mut depth = 1u8;
         let mut nodes_searched = 0;
+        let mut repetitions_found = 0;
 
         loop {
             self.board = board;
+            let mut history = self.search_history();
             let result = Self::search_core_until(
                 self,
                 depth,
@@ -386,11 +501,11 @@ impl ChessBot {
                 MAX_DEPTH_EXTENSIONS,
                 Some(deadline),
                 &mut nodes_searched,
+                &mut history,
+                &mut repetitions_found,
             );
 
-            if result.is_none() {
-                break;
-            }
+            let Some(score_cp) = result else { break };
 
             if let Some(entry) = self.transposition_table.get(board.get_hash())
                 && legal_moves.contains(&entry.best_move)
@@ -399,7 +514,14 @@ impl ChessBot {
             }
             self.last_search_stats.completed_depth = depth;
 
-            if depth == u8::MAX {
+            if !on_info(SearchInfo {
+                depth,
+                score: score_cp,
+                nodes_searched,
+                best_move,
+                pv: self.principal_variation(board, depth.saturating_add(MAX_DEPTH_EXTENSIONS)),
+            }) || depth == u8::MAX
+            {
                 break;
             }
             depth += 1;
@@ -424,6 +546,48 @@ mod tests {
         let mut bot = create_chess_bot();
 
         assert!(bot.search(board, 5) >= MATE_SCORE_THRESHOLD);
+    }
+
+    #[test]
+    fn scores_a_threefold_repetition_as_a_draw() {
+        let mut board = Board::default();
+        let mut history = vec![board];
+        for text in [
+            "g1f3", "g8f6", "f3g1", "f6g8", "g1f3", "g8f6", "f3g1", "f6g8",
+        ] {
+            let chess_move: ChessMove = text.parse().unwrap();
+            let mut next_board = Board::default();
+            board.make_move(chess_move, &mut next_board);
+            board = next_board;
+            history.push(board);
+        }
+
+        let mut bot = create_chess_bot();
+        bot.set_game_history(&history);
+
+        assert_eq!(bot.search(board, 1), 0);
+        assert!(bot.transposition_table.get(board.get_hash()).is_none());
+    }
+
+    #[test]
+    fn does_not_cache_a_score_that_depends_on_a_repetition() {
+        let mut board = Board::default();
+        let mut history = vec![board];
+        for text in [
+            "g1f3", "g8f6", "f3g1", "f6g8", "g1f3", "g8f6", "f3g1", "f6g8", "g1f3",
+        ] {
+            let chess_move: ChessMove = text.parse().unwrap();
+            let mut next_board = Board::default();
+            board.make_move(chess_move, &mut next_board);
+            board = next_board;
+            history.push(board);
+        }
+
+        let mut bot = create_chess_bot();
+        bot.set_game_history(&history);
+        bot.search(board, 1);
+
+        assert!(bot.transposition_table.get(board.get_hash()).is_none());
     }
 
     #[test]
@@ -537,12 +701,43 @@ mod tests {
     fn timed_search_returns_a_legal_move() {
         let board = Board::default();
         let mut bot = create_chess_bot();
+        let mut info = Vec::new();
 
-        let best_move = bot.search_moves(board, 100);
+        let best_move = bot.search_moves_with_info(board, 100, |iteration| {
+            info.push(iteration);
+            true
+        });
 
         assert!(MoveGen::new_legal(&board).any(|legal_move| legal_move == best_move));
         assert!(bot.last_search_stats().completed_depth > 0);
         assert!(bot.last_search_stats().nodes_searched > 0);
+        assert_eq!(
+            info.last().unwrap().depth,
+            bot.last_search_stats().completed_depth
+        );
+        assert!(info.last().unwrap().nodes_searched <= bot.last_search_stats().nodes_searched);
+    }
+
+    #[test]
+    fn fixed_depth_search_reports_each_completed_iteration() {
+        let board = Board::default();
+        let mut bot = create_chess_bot();
+        let mut info = Vec::new();
+
+        let best_move = bot.search_best_move_with_info(board, 2, |iteration| {
+            info.push(iteration);
+            true
+        });
+
+        assert_eq!(
+            info.iter()
+                .map(|iteration| iteration.depth)
+                .collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        assert!(info[1].nodes_searched >= info[0].nodes_searched);
+        assert_eq!(info[1].pv.first(), Some(&best_move));
+        assert!(MoveGen::new_legal(&board).any(|legal_move| legal_move == best_move));
     }
 
     #[test]
