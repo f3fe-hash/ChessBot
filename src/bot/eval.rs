@@ -1,5 +1,5 @@
-use chess::{Board, BoardStatus, Color, Piece, Square};
-use std::i32;
+use chess::ALL_SQUARES;
+use chess::{Board, BoardStatus, Color, Piece};
 
 const PAWN_VALUE: i32 = 100;
 const KNIGHT_VALUE: i32 = 300;
@@ -93,14 +93,14 @@ const KING_MIDDLE_PST: [i32; 64] = [
 
 fn get_pst_index(i: u8, color: Color) -> usize {
     if color == Color::White {
-        return i as usize;
+        i as usize
     } else {
-        return (i ^ 56) as usize; // Flips the bits for the ranks.
+        (i ^ 56) as usize // Flips the bits for the ranks.
     }
 }
 
 pub fn get_piece_value(piece: Option<Piece>, mvvlva: bool) -> i16 {
-    return match piece {
+    match piece {
         Some(Piece::Pawn) => 100,
         Some(Piece::Knight) => 300,
         Some(Piece::Bishop) => 320,
@@ -116,23 +116,18 @@ pub fn get_piece_value(piece: Option<Piece>, mvvlva: bool) -> i16 {
         }
 
         None => 0,
-    };
+    }
 }
 
 pub fn evaluate(board: Board) -> i32 {
     let mut eval: i32 = 0;
 
-    for i in 0..64 {
-        let sq: Square;
-        unsafe {
-            sq = Square::new(i);
-        } // For some reason, this (Square::new) is unsafe.
-
+    for (i, &sq) in ALL_SQUARES.iter().enumerate() {
         let color = board.color_on(sq);
 
         let mut pst_idx = 0;
         if let Some(piece_color) = color {
-            pst_idx = get_pst_index(i, piece_color);
+            pst_idx = get_pst_index(i as u8, piece_color);
         }
 
         let mut piece_value: i32 = 0;
@@ -270,7 +265,7 @@ fn quiescence_search_core(board: Board, mut alpha: i32, mut beta: i32, ply: u16)
         }
     }
 
-    return best_eval;
+    best_eval
 }
 
 pub fn quiescence_search(board: Board) -> i32 {
