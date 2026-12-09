@@ -1,5 +1,5 @@
 use chess::ALL_SQUARES;
-use chess::{Board, BoardStatus, Color, Piece};
+use chess::{Board, Color, Piece};
 use std::time::Instant;
 
 const PAWN_VALUE: i32 = 100;
@@ -121,58 +121,128 @@ pub fn get_piece_value(piece: Option<Piece>, mvvlva: bool) -> i16 {
 }
 
 pub fn evaluate(board: Board) -> i32 {
-    let mut eval: i32 = 0;
+    // Scores are always from White's point of view.
+    let mut eval = 0i32;
+    let mut pawn_files = [[0u8; 8]; 2];
+    let mut pawn_ranks = [[0u8; 8]; 2];
+    let mut bishop_count = [0u8; 2];
+    let mut rook_files = [[0u8; 8]; 2];
 
+    // One square scan keeps this allocation-free and avoids repeated board
+    // lookups for empty squares.
     for (i, &sq) in ALL_SQUARES.iter().enumerate() {
-        let color = board.color_on(sq);
+        let Some(piece) = board.piece_on(sq) else {
+            continue;
+        };
+        let Some(color) = board.color_on(sq) else {
+            continue;
+        };
 
-        let mut pst_idx = 0;
-        if let Some(piece_color) = color {
-            pst_idx = get_pst_index(i as u8, piece_color);
+        let side = if color == Color::White { 0 } else { 1 };
+        let sign = if side == 0 { 1 } else { -1 };
+        let pst_idx = get_pst_index(i as u8, color);
+
+        let (material, pst) = match piece {
+            Piece::Pawn => {
+                let file = (i % 8) as usize;
+                let rank = (i / 8) as usize;
+                pawn_files[side][file] += 1;
+                pawn_ranks[side][file] |= 1 << rank;
+                (PAWN_VALUE, PAWN_MIDDLE_PST[pst_idx])
+            }
+            Piece::Knight => (KNIGHT_VALUE, KNIGHT_MIDDLE_PST[pst_idx]),
+            Piece::Bishop => {
+                bishop_count[side] += 1;
+                (BISHOP_VALUE, BISHOP_MIDDLE_PST[pst_idx])
+            }
+            Piece::Rook => {
+                rook_files[side][(i % 8) as usize] += 1;
+                (ROOK_VALUE, ROOK_MIDDLE_PST[pst_idx])
+            }
+            Piece::Queen => (QUEEN_VALUE, QUEEN_MIDDLE_PST[pst_idx]),
+            Piece::King => (0, KING_MIDDLE_PST[pst_idx]),
+        };
+
+        eval += sign * (material * PIECE_VALUE_MULTIPLIER + pst * PST_MULTIPLIER);
+    }
+
+    // Bishop pair.
+    for side in 0..2 {
+        if bishop_count[side] >= 2 {
+            eval += if side == 0 { 30 } else { -30 };
         }
+    }
 
-        let mut piece_value: i32 = 0;
-        let mut pst_value: i32 = 0;
-        match board.piece_on(sq) {
-            Some(Piece::Pawn) => {
-                piece_value += PAWN_VALUE;
-                pst_value += PAWN_MIDDLE_PST[pst_idx];
-            }
-            Some(Piece::Knight) => {
-                piece_value += KNIGHT_VALUE;
-                pst_value += KNIGHT_MIDDLE_PST[pst_idx];
-            }
-            Some(Piece::Bishop) => {
-                piece_value += BISHOP_VALUE;
-                pst_value += BISHOP_MIDDLE_PST[pst_idx];
-            }
-            Some(Piece::Rook) => {
-                piece_value += ROOK_VALUE;
-                pst_value += ROOK_MIDDLE_PST[pst_idx];
-            }
-            Some(Piece::Queen) => {
-                piece_value += QUEEN_VALUE;
-                pst_value += QUEEN_MIDDLE_PST[pst_idx];
-            }
-            Some(Piece::King) => {
-                pst_value += KING_MIDDLE_PST[pst_idx];
+    // Pawn structure and passed-pawn bonuses.
+    for side in 0..2 {
+        let sign = if side == 0 { 1 } else { -1 };
+        let enemy = 1 - side;
+
+        for file in 0..8 {
+            let count = pawn_files[side][file];
+
+            // Penalize every pawn beyond the first on a file.
+            if count > 1 {
+                eval -= sign * 12 * (count as i32 - 1);
             }
 
-            None => {}
+            if count == 0 {
+                continue;
+            }
+
+            // Isolated pawns have no friendly pawn on either adjacent file.
+            let has_left = file > 0 && pawn_files[side][file - 1] != 0;
+            let has_right = file < 7 && pawn_files[side][file + 1] != 0;
+            if !has_left && !has_right {
+                eval -= sign * 10 * count as i32;
+            }
+
+            // Passed pawn: no opposing pawn on its file or adjacent files
+            // can stop or capture it.
+            let mut adjacent_enemy_pawns = 0u8;
+            let start = file.saturating_sub(1);
+            let end = (file + 1).min(7);
+            for enemy_file in start..=end {
+                adjacent_enemy_pawns |= pawn_ranks[enemy][enemy_file];
+            }
+
+            let mut ranks = pawn_ranks[side][file];
+            while ranks != 0 {
+                let rank = ranks.trailing_zeros() as usize;
+                ranks &= ranks - 1;
+
+                let is_passed = if side == 0 {
+                    // A White pawn is blocked by enemy pawns on higher ranks.
+                    rank == 7 || adjacent_enemy_pawns >> (rank + 1) == 0
+                } else {
+                    // A Black pawn is blocked by enemy pawns on lower ranks.
+                    rank == 0 || (adjacent_enemy_pawns & ((1u16 << rank) as u8 - 1)) == 0
+                };
+
+                if is_passed {
+                    let advance = if side == 0 { rank } else { 7 - rank };
+                    let bonus = [0, 5, 10, 20, 35, 60, 100, 0][advance];
+                    eval += sign * bonus;
+                }
+            }
         }
+    }
 
-        let square_eval: i32 = piece_value * PIECE_VALUE_MULTIPLIER + pst_value * PST_MULTIPLIER;
-
-        match color {
-            Some(Color::White) => {
-                eval += square_eval;
+    // Rooks are more effective on open and semi-open files.
+    for side in 0..2 {
+        let sign = if side == 0 { 1 } else { -1 };
+        for file in 0..8 {
+            if rook_files[side][file] == 0 {
+                continue;
             }
-
-            Some(Color::Black) => {
-                eval -= square_eval;
-            }
-
-            None => {}
+            let bonus = if pawn_files[0][file] == 0 && pawn_files[1][file] == 0 {
+                15
+            } else if pawn_files[side][file] == 0 {
+                8
+            } else {
+                0
+            };
+            eval += sign * bonus * rook_files[side][file] as i32;
         }
     }
 
@@ -198,31 +268,33 @@ fn quiescence_search_until(
         return None;
     }
 
-    let board_color: Color = board.side_to_move();
-    let status: BoardStatus = board.status();
+    let board_color = board.side_to_move();
+    let in_check = board.checkers().popcnt() > 0;
 
-    // End of game.
-    if status == BoardStatus::Checkmate {
-        if board_color == Color::White {
-            // White is checkmated, so black has won.
-            return Some(MATE_EVAL_BLACK + ply as i32);
-        } else {
-            // Black is checkmated, so white has won.
-            return Some(MATE_EVAL_WHITE - ply as i32);
+    // Generate legal moves once. Board::status() also generates moves, so
+    // calling it here and then constructing MoveGen again did duplicate work.
+    let mut legal_moves = chess::MoveGen::new_legal(&board);
+    let first_move = legal_moves.next();
+
+    if first_move.is_none() {
+        if in_check {
+            return Some(if board_color == Color::White {
+                MATE_EVAL_BLACK + ply as i32
+            } else {
+                MATE_EVAL_WHITE - ply as i32
+            });
         }
-    } else if status == BoardStatus::Stalemate {
-        // Stalemate
-        return Some(0);
+        return Some(0); // Stalemate.
     }
 
-    let in_check = board.checkers().popcnt() > 0;
-    let mut best_eval = if board_color == Color::White {
-        MIN_EVAL
+    let mut best_eval;
+    if in_check {
+        best_eval = if board_color == Color::White {
+            MIN_EVAL
+        } else {
+            MAX_EVAL
+        };
     } else {
-        MAX_EVAL
-    };
-
-    if !in_check {
         best_eval = evaluate(board);
 
         match board_color {
@@ -242,41 +314,38 @@ fn quiescence_search_until(
     }
 
     let en_passant = board.en_passant();
-    for legal_move in chess::MoveGen::new_legal(&board) {
+    for legal_move in first_move.into_iter().chain(legal_moves) {
         let is_capture = board.piece_on(legal_move.get_dest()).is_some()
             || en_passant == Some(legal_move.get_dest());
         let is_promotion = legal_move.get_promotion().is_some();
+
         if !in_check && !is_capture && !is_promotion {
             continue;
         }
 
-        // Search the child-node
         let mut child_board = Board::default();
         board.make_move(legal_move, &mut child_board);
-        let eval =
-            quiescence_search_until(child_board, alpha, beta, ply + 1, deadline, nodes_searched)?;
+        let eval = quiescence_search_until(
+            child_board,
+            alpha,
+            beta,
+            ply.saturating_add(1),
+            deadline,
+            nodes_searched,
+        )?;
 
-        // Update the best evaluation.
         match board_color {
-            Color::Black => {
-                // The lower the eval, the better the position is for black.
-                if eval < best_eval {
-                    best_eval = eval;
-                }
-
-                if eval < beta {
-                    beta = eval;
-                }
-            }
             Color::White => {
-                // The higher the eval, the better the position is for white.
                 if eval > best_eval {
                     best_eval = eval;
                 }
-
-                if eval > alpha {
-                    alpha = eval;
+                alpha = alpha.max(eval);
+            }
+            Color::Black => {
+                if eval < best_eval {
+                    best_eval = eval;
                 }
+                beta = beta.min(eval);
             }
         }
 

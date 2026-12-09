@@ -344,6 +344,26 @@ impl ChessBot {
         Self::search_core(self, depth, MIN_EVAL, MAX_EVAL, 0, MAX_DEPTH_EXTENSIONS)
     }
 
+    pub fn search_best_move(&mut self, board: Board, depth: u8) -> ChessMove {
+        let Some(fallback_move) = MoveGen::new_legal(&board).next() else {
+            return ChessMove::default();
+        };
+        if depth == 0 {
+            return fallback_move;
+        }
+
+        self.board = board;
+        Self::search_core(self, depth, MIN_EVAL, MAX_EVAL, 0, MAX_DEPTH_EXTENSIONS);
+
+        self.transposition_table
+            .get(board.get_hash())
+            .map(|entry| entry.best_move)
+            .filter(|best_move| {
+                MoveGen::new_legal(&board).any(|legal_move| legal_move == *best_move)
+            })
+            .unwrap_or(fallback_move)
+    }
+
     pub fn search_moves(&mut self, board: Board, timelimit_ms: u32) -> ChessMove {
         self.last_search_stats = SearchStats::default();
         let legal_moves: Vec<ChessMove> = MoveGen::new_legal(&board).collect();
