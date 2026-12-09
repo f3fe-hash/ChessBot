@@ -2,6 +2,7 @@ pub mod eval;
 use chess::{Board, BoardStatus, CacheTable, ChessMove, Color, EMPTY, MoveGen};
 use eval::{MATE_EVAL_BLACK, MATE_EVAL_WHITE, MATE_SCORE_THRESHOLD, MAX_EVAL, MIN_EVAL};
 use std::cmp::Ordering;
+use std::time::{Duration, Instant};
 
 fn score_to_tt(score: i32, ply: u16) -> i32 {
     if score >= MATE_SCORE_THRESHOLD {
@@ -33,6 +34,12 @@ enum TTBound {
 
 const MAX_DEPTH_EXTENSIONS: u8 = 2;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SearchStats {
+    pub completed_depth: u8,
+    pub nodes_searched: u64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct TranspositionTableEntry {
     eval: i32,
@@ -46,6 +53,7 @@ struct TranspositionTableEntry {
 pub struct ChessBot {
     transposition_table: CacheTable<TranspositionTableEntry>,
     board: Board,
+    last_search_stats: SearchStats,
 }
 
 pub fn create_chess_bot() -> ChessBot {
@@ -63,6 +71,7 @@ pub fn create_chess_bot() -> ChessBot {
     ChessBot {
         transposition_table: tt,
         board: Board::default(),
+        last_search_stats: SearchStats::default(),
     }
 }
 
@@ -137,11 +146,40 @@ impl ChessBot {
     fn search_core(
         &mut self,
         depth: u8,
+        alpha: i32,
+        beta: i32,
+        ply: u16,
+        extensions_left: u8,
+    ) -> i32 {
+        let mut nodes_searched = 0;
+        Self::search_core_until(
+            self,
+            depth,
+            alpha,
+            beta,
+            ply,
+            extensions_left,
+            None,
+            &mut nodes_searched,
+        )
+        .expect("an unlimited search cannot time out")
+    }
+
+    fn search_core_until(
+        &mut self,
+        depth: u8,
         mut alpha: i32,
         mut beta: i32,
         ply: u16,
         extensions_left: u8,
-    ) -> i32 {
+        deadline: Option<Instant>,
+        nodes_searched: &mut u64,
+    ) -> Option<i32> {
+        *nodes_searched += 1;
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return None;
+        }
+
         let alpha_original = alpha;
         let beta_original = beta;
         let zobrist = self.board.get_hash();
@@ -153,7 +191,7 @@ impl ChessBot {
                 let eval = score_from_tt(tt_entry.eval, ply);
                 match tt_entry.bound {
                     TTBound::Exact => {
-                        return eval;
+                        return Some(eval);
                     }
 
                     TTBound::Lower => {
@@ -168,7 +206,7 @@ impl ChessBot {
                 }
 
                 if alpha >= beta {
-                    return eval;
+                    return Some(eval);
                 }
             }
         }
@@ -180,19 +218,26 @@ impl ChessBot {
         if status == BoardStatus::Checkmate {
             if board_color == Color::White {
                 // White is checkmated, so black has won.
-                return MATE_EVAL_BLACK + ply as i32;
+                return Some(MATE_EVAL_BLACK + ply as i32);
             } else {
                 // Black is checkmated, so white has won.
-                return MATE_EVAL_WHITE - ply as i32;
+                return Some(MATE_EVAL_WHITE - ply as i32);
             }
         } else if status == BoardStatus::Stalemate {
             // Stalemate
-            return 0;
+            return Some(0);
         }
 
         if depth == 0 {
             // Extend forcing captures and check evasions past the nominal leaf.
-            return eval::quiescence_search_with_window(self.board, alpha, beta, ply);
+            return eval::quiescence_search_until_with_window(
+                self.board,
+                alpha,
+                beta,
+                ply,
+                deadline,
+                nodes_searched,
+            );
         }
 
         let mut moves: MoveGen = MoveGen::new_legal(&self.board);
@@ -220,16 +265,19 @@ impl ChessBot {
             self.board.make_move(legal_move, &mut child_board);
             self.board = child_board;
 
-            let eval: i32 = Self::search_core(
+            let eval = Self::search_core_until(
                 self,
                 depth.saturating_sub(1).saturating_add_signed(extension),
                 alpha,
                 beta,
                 ply + 1,
                 extensions_left - extensions_used,
+                deadline,
+                nodes_searched,
             );
 
             self.board = original;
+            let eval = eval?;
 
             // Update the best evaluation.
             match board_color {
@@ -288,12 +336,61 @@ impl ChessBot {
             );
         }
 
-        best_eval
+        Some(best_eval)
     }
 
     pub fn search(&mut self, board: Board, depth: u8) -> i32 {
         self.board = board;
         Self::search_core(self, depth, MIN_EVAL, MAX_EVAL, 0, MAX_DEPTH_EXTENSIONS)
+    }
+
+    pub fn search_moves(&mut self, board: Board, timelimit_ms: u32) -> ChessMove {
+        self.last_search_stats = SearchStats::default();
+        let legal_moves: Vec<ChessMove> = MoveGen::new_legal(&board).collect();
+        let Some(mut best_move) = legal_moves.first().copied() else {
+            return ChessMove::default();
+        };
+
+        let deadline = Instant::now() + Duration::from_millis(timelimit_ms.into());
+        let mut depth = 1u8;
+        let mut nodes_searched = 0;
+
+        loop {
+            self.board = board;
+            let result = Self::search_core_until(
+                self,
+                depth,
+                MIN_EVAL,
+                MAX_EVAL,
+                0,
+                MAX_DEPTH_EXTENSIONS,
+                Some(deadline),
+                &mut nodes_searched,
+            );
+
+            if result.is_none() {
+                break;
+            }
+
+            if let Some(entry) = self.transposition_table.get(board.get_hash())
+                && legal_moves.contains(&entry.best_move)
+            {
+                best_move = entry.best_move;
+            }
+            self.last_search_stats.completed_depth = depth;
+
+            if depth == u8::MAX {
+                break;
+            }
+            depth += 1;
+        }
+
+        self.last_search_stats.nodes_searched = nodes_searched;
+        best_move
+    }
+
+    pub fn last_search_stats(&self) -> SearchStats {
+        self.last_search_stats
     }
 }
 
@@ -414,5 +511,36 @@ mod tests {
             bot.search_core(1, MIN_EVAL, MAX_EVAL, 3, MAX_DEPTH_EXTENSIONS),
             MATE_EVAL_WHITE - 4
         );
+    }
+
+    #[test]
+    fn timed_search_returns_a_legal_move() {
+        let board = Board::default();
+        let mut bot = create_chess_bot();
+
+        let best_move = bot.search_moves(board, 100);
+
+        assert!(MoveGen::new_legal(&board).any(|legal_move| legal_move == best_move));
+        assert!(bot.last_search_stats().completed_depth > 0);
+        assert!(bot.last_search_stats().nodes_searched > 0);
+    }
+
+    #[test]
+    fn zero_time_search_reports_no_completed_depth() {
+        let board = Board::default();
+        let mut bot = create_chess_bot();
+
+        bot.search_moves(board, 0);
+
+        assert_eq!(bot.last_search_stats().completed_depth, 0);
+        assert_eq!(bot.last_search_stats().nodes_searched, 1);
+    }
+
+    #[test]
+    fn timed_search_returns_default_when_no_legal_moves_exist() {
+        let board: Board = "7k/6Q1/6K1/8/8/8/8/8 b - - 0 1".parse().unwrap();
+        let mut bot = create_chess_bot();
+
+        assert_eq!(bot.search_moves(board, 100), ChessMove::default());
     }
 }

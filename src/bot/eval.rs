@@ -1,5 +1,6 @@
 use chess::ALL_SQUARES;
 use chess::{Board, BoardStatus, Color, Piece};
+use std::time::Instant;
 
 const PAWN_VALUE: i32 = 100;
 const KNIGHT_VALUE: i32 = 300;
@@ -178,7 +179,25 @@ pub fn evaluate(board: Board) -> i32 {
     eval
 }
 
-fn quiescence_search_core(board: Board, mut alpha: i32, mut beta: i32, ply: u16) -> i32 {
+fn quiescence_search_core(board: Board, alpha: i32, beta: i32, ply: u16) -> i32 {
+    let mut nodes_searched = 0;
+    quiescence_search_until(board, alpha, beta, ply, None, &mut nodes_searched)
+        .expect("an unlimited quiescence search cannot time out")
+}
+
+fn quiescence_search_until(
+    board: Board,
+    mut alpha: i32,
+    mut beta: i32,
+    ply: u16,
+    deadline: Option<Instant>,
+    nodes_searched: &mut u64,
+) -> Option<i32> {
+    *nodes_searched += 1;
+    if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+        return None;
+    }
+
     let board_color: Color = board.side_to_move();
     let status: BoardStatus = board.status();
 
@@ -186,14 +205,14 @@ fn quiescence_search_core(board: Board, mut alpha: i32, mut beta: i32, ply: u16)
     if status == BoardStatus::Checkmate {
         if board_color == Color::White {
             // White is checkmated, so black has won.
-            return MATE_EVAL_BLACK + ply as i32;
+            return Some(MATE_EVAL_BLACK + ply as i32);
         } else {
             // Black is checkmated, so white has won.
-            return MATE_EVAL_WHITE - ply as i32;
+            return Some(MATE_EVAL_WHITE - ply as i32);
         }
     } else if status == BoardStatus::Stalemate {
         // Stalemate
-        return 0;
+        return Some(0);
     }
 
     let in_check = board.checkers().popcnt() > 0;
@@ -209,13 +228,13 @@ fn quiescence_search_core(board: Board, mut alpha: i32, mut beta: i32, ply: u16)
         match board_color {
             Color::White => {
                 if best_eval >= beta {
-                    return best_eval;
+                    return Some(best_eval);
                 }
                 alpha = alpha.max(best_eval);
             }
             Color::Black => {
                 if best_eval <= alpha {
-                    return best_eval;
+                    return Some(best_eval);
                 }
                 beta = beta.min(best_eval);
             }
@@ -234,7 +253,8 @@ fn quiescence_search_core(board: Board, mut alpha: i32, mut beta: i32, ply: u16)
         // Search the child-node
         let mut child_board = Board::default();
         board.make_move(legal_move, &mut child_board);
-        let eval: i32 = quiescence_search_core(child_board, alpha, beta, ply + 1);
+        let eval =
+            quiescence_search_until(child_board, alpha, beta, ply + 1, deadline, nodes_searched)?;
 
         // Update the best evaluation.
         match board_color {
@@ -265,15 +285,22 @@ fn quiescence_search_core(board: Board, mut alpha: i32, mut beta: i32, ply: u16)
         }
     }
 
-    best_eval
+    Some(best_eval)
 }
 
 pub fn quiescence_search(board: Board) -> i32 {
     quiescence_search_core(board, MIN_EVAL, MAX_EVAL, 0)
 }
 
-pub(crate) fn quiescence_search_with_window(board: Board, alpha: i32, beta: i32, ply: u16) -> i32 {
-    quiescence_search_core(board, alpha, beta, ply)
+pub(crate) fn quiescence_search_until_with_window(
+    board: Board,
+    alpha: i32,
+    beta: i32,
+    ply: u16,
+    deadline: Option<Instant>,
+    nodes_searched: &mut u64,
+) -> Option<i32> {
+    quiescence_search_until(board, alpha, beta, ply, deadline, nodes_searched)
 }
 
 #[cfg(test)]
