@@ -1,13 +1,27 @@
 pub mod eval;
-use chess::{Board, BoardStatus, CacheTable, Color, EMPTY, MoveGen};
-use std::i32;
-use eval::evaluate;
+use chess::{Board, BoardStatus, CacheTable, ChessMove, Color, EMPTY, MoveGen};
+use eval::{MATE_EVAL_BLACK, MATE_EVAL_WHITE, MATE_SCORE_THRESHOLD, MAX_EVAL, MIN_EVAL};
+use std::{cmp::Ordering, hash::Hash};
 
-pub const MIN_EVAL: i32 = i32::MIN;
-pub const MAX_EVAL: i32 = i32::MAX;
+fn score_to_tt(score: i32, ply: u16) -> i32 {
+    if score >= MATE_SCORE_THRESHOLD {
+        score + ply as i32
+    } else if score <= -MATE_SCORE_THRESHOLD {
+        score - ply as i32
+    } else {
+        score
+    }
+}
 
-pub const MATE_EVAL_WHITE: i32 = 100000;
-pub const MATE_EVAL_BLACK: i32 = -100000;
+fn score_from_tt(score: i32, ply: u16) -> i32 {
+    if score >= MATE_SCORE_THRESHOLD {
+        score - ply as i32
+    } else if score <= -MATE_SCORE_THRESHOLD {
+        score + ply as i32
+    } else {
+        score
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum TTBound {
@@ -17,77 +31,156 @@ enum TTBound {
     UPPER,
 }
 
+const MAX_DEPTH_EXTENSIONS: u8 = 2;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct TranspositionTableEntry {
     eval: i32,
-    depth: u8,
+    eval_depth: u8,
     bound: TTBound,
+
+    move_depth: u8,
+    best_move: ChessMove
 }
 
 pub struct ChessBot {
     transposition_table: CacheTable<TranspositionTableEntry>,
+    board: Board,
 }
 
 pub fn create_chess_bot() -> ChessBot {
     let tt: CacheTable<TranspositionTableEntry> = CacheTable::new(
-        16384,
+        32768,
         TranspositionTableEntry {
             eval: 0,
-            depth: 0,
+            eval_depth: 0,
             bound: TTBound::NONE,
+            move_depth: 0,
+            best_move: ChessMove::default()
         },
     );
 
     ChessBot {
         transposition_table: tt,
+        board: Board::default(),
     }
 }
 
-
-
 impl ChessBot {
-    fn search_core(&mut self, board: Board, depth: u8, mut alpha: i32, mut beta: i32) -> i32 {
+    fn eval_move(&self, move1: &ChessMove) -> i16 {
+        let captured: Option<chess::Piece> = self.board.piece_on(move1.get_dest());
+        let moved: Option<chess::Piece> = self.board.piece_on(move1.get_source());
+
+        // MVV-LVA
+        let capture_score: i16 = eval::get_piece_value(captured, true);
+        let moved_score: i16 = eval::get_piece_value(moved, true);
+        let mvv_lva_score = capture_score * 3 - moved_score;
+
+        // TT
+        let mut tt_score: i16 = 0;
+        let hash: u64 = self.board.get_hash();
+        let entry: Option<TranspositionTableEntry> = self.transposition_table.get(hash);
+        if let Some(entry) = entry {
+            if entry.best_move == *move1 {
+                // Good move. Should continue exploring.
+                tt_score = 200 * entry.move_depth as i16;
+            }
+        }
+
+        return mvv_lva_score + tt_score;
+    }
+
+    fn compare_moves(&self, move1: &ChessMove, move2: &ChessMove) -> Ordering {
+        let eval1: i16 = self.eval_move(move1);
+        let eval2: i16 = self.eval_move(move2);
+
+        if eval1 == eval2 {
+            return Ordering::Equal;
+        } else if eval1 < eval2 {
+            return Ordering::Less;
+        } else {
+            return Ordering::Greater;
+        }
+    }
+
+    fn sort_moves(&self, mut moves: Vec<ChessMove>) -> Vec<ChessMove> {
+        moves.sort_unstable_by(|move1: &ChessMove, move2: &ChessMove| {
+            self.compare_moves(move2, move1)
+        });
+        return moves;
+    }
+
+    fn depth_extension(board: Board, move1: ChessMove) -> i8 {
+        let mut extension = 0;
+
+        // Promotions are complicated, search deeper.
+        if move1.get_promotion().is_some() {extension += 2;}
+
+        // Extend checks.
+        let mut child_board = Board::default();
+        board.make_move(move1, &mut child_board);
+        if child_board.checkers().popcnt() > 0 {extension += 1;}
+
+        // Reduce quiet moves; quiescence search handles forcing captures.
+        if board.piece_on(move1.get_dest()).is_none()
+            && board.en_passant() != Some(move1.get_dest())
+        {
+            extension -= 1;
+        }
+
+        extension
+    }
+
+    fn search_core(
+        &mut self,
+        depth: u8,
+        mut alpha: i32,
+        mut beta: i32,
+        ply: u16,
+        extensions_left: u8,
+    ) -> i32 {
         let alpha_original = alpha;
         let beta_original = beta;
-        let zobrist = board.get_hash();
+        let zobrist = self.board.get_hash();
         let tt_entry: Option<TranspositionTableEntry> = self.transposition_table.get(zobrist);
 
         if let Some(tt_entry) = tt_entry {
             // Already evaluated this position.
-            if tt_entry.depth >= depth {
+            if tt_entry.eval_depth >= depth {
+                let eval = score_from_tt(tt_entry.eval, ply);
                 match tt_entry.bound {
                     TTBound::EXACT => {
-                        return tt_entry.eval;
+                        return eval;
                     }
 
                     TTBound::LOWER => {
-                        alpha = alpha.max(tt_entry.eval);
+                        alpha = alpha.max(eval);
                     }
 
                     TTBound::UPPER => {
-                        beta = beta.min(tt_entry.eval);
+                        beta = beta.min(eval);
                     }
 
                     TTBound::NONE => {}
                 }
 
                 if alpha >= beta {
-                    return tt_entry.eval;
+                    return eval;
                 }
             }
         }
 
-        let board_color: Color = board.side_to_move();
-        let status: BoardStatus = board.status();
+        let board_color: Color = self.board.side_to_move();
+        let status: BoardStatus = self.board.status();
 
         // End of game.
         if status == BoardStatus::Checkmate {
             if board_color == Color::White {
                 // White is checkmated, so black has won.
-                return MATE_EVAL_BLACK - depth as i32;
+                return MATE_EVAL_BLACK + ply as i32;
             } else {
                 // Black is checkmated, so white has won.
-                return MATE_EVAL_WHITE + depth as i32;
+                return MATE_EVAL_WHITE - ply as i32;
             }
         } else if status == BoardStatus::Stalemate {
             // Stalemate
@@ -95,11 +188,11 @@ impl ChessBot {
         }
 
         if depth == 0 {
-            // Leaf node. Evaluate position.
-            return evaluate(board);
+            // Extend forcing captures and check evasions past the nominal leaf.
+            return eval::quiescence_search_with_window(self.board, alpha, beta, ply);
         }
 
-        let mut moves: MoveGen = MoveGen::new_legal(&board);
+        let mut moves: MoveGen = MoveGen::new_legal(&self.board);
 
         // Best evaluation from all of the child nodes.
         let mut best_eval: i32 = 0;
@@ -109,15 +202,33 @@ impl ChessBot {
             best_eval = MAX_EVAL;
         }
 
-        let mut result_board: Board = Board::default();
         moves.set_iterator_mask(!EMPTY); // Look for all of the moves.
+        let mut moves: Vec<ChessMove> = moves.collect();
+        moves = self.sort_moves(moves); // Sort moves for more efficient alpha-beta pruning.
 
         // Iterate through all child positions.
-        for legal_move in &mut moves {
+        for legal_move in moves {
             // Search the child-node
-            board.make_move(legal_move, &mut result_board);
-            let eval: i32 = Self::search_core(self, result_board, depth - 1, alpha, beta);
-            // `result_board` is trashed.
+            let original: Board = self.board;
+            let extension = Self::depth_extension(original, legal_move);
+            let extension = extension.min(extensions_left as i8);
+            let extensions_used = extension.max(0) as u8;
+            let mut child_board = Board::default();
+            self.board.make_move(legal_move, &mut child_board);
+            self.board = child_board;
+
+            let eval: i32 = Self::search_core(
+                self,
+                depth
+                    .saturating_sub(1)
+                    .saturating_add_signed(extension),
+                alpha,
+                beta,
+                ply + 1,
+                extensions_left - extensions_used,
+            );
+
+            self.board = original;
 
             // Update the best evaluation.
             match board_color {
@@ -156,13 +267,15 @@ impl ChessBot {
             TTBound::EXACT
         };
 
-        if tt_entry.map_or(true, |entry| entry.depth <= depth) {
+        if tt_entry.map_or(true, |entry| entry.eval_depth <= depth) {
             self.transposition_table.add(
                 zobrist,
                 TranspositionTableEntry {
-                    eval: best_eval,
-                    depth,
+                    eval: score_to_tt(best_eval, ply),
+                    eval_depth: depth,
                     bound,
+                    move_depth: 0,
+                    best_move: ChessMove::default()
                 },
             );
         }
@@ -171,7 +284,8 @@ impl ChessBot {
     }
 
     pub fn search(&mut self, board: Board, depth: u8) -> i32 {
-        return Self::search_core(self, board, depth, MIN_EVAL, MAX_EVAL);
+        self.board = board;
+        return Self::search_core(self, depth, MIN_EVAL, MAX_EVAL, 0, MAX_DEPTH_EXTENSIONS);
     }
 }
 
@@ -184,7 +298,7 @@ mod tests {
         let board: Board = "8/8/8/8/5R2/6K1/8/6k1 w - - 0 1".parse().unwrap();
         let mut bot = create_chess_bot();
 
-        assert!(bot.search(board, 5) >= MATE_EVAL_WHITE);
+        assert!(bot.search(board, 5) >= MATE_SCORE_THRESHOLD);
     }
 
     #[test]
@@ -192,10 +306,11 @@ mod tests {
         let board = Board::default();
         let mut bot = create_chess_bot();
 
-        bot.search_core(board, 1, MIN_EVAL, MAX_EVAL);
+        bot.board = board;
+        bot.search_core(1, MIN_EVAL, MAX_EVAL, 0, MAX_DEPTH_EXTENSIONS);
 
         let entry = bot.transposition_table.get(board.get_hash()).unwrap();
-        assert_eq!(entry.depth, 1);
+        assert_eq!(entry.eval_depth, 1);
         assert_eq!(entry.bound, TTBound::EXACT);
     }
 
@@ -204,17 +319,50 @@ mod tests {
         let board = Board::default();
         let mut bot = create_chess_bot();
 
-        bot.search_core(board, 1, MIN_EVAL, -1);
+        bot.board = board;
+        bot.search_core(1, MIN_EVAL, -1, 0, MAX_DEPTH_EXTENSIONS);
         assert_eq!(
             bot.transposition_table.get(board.get_hash()).unwrap().bound,
             TTBound::LOWER
         );
 
-        bot.search_core(board, 1, 1, MAX_EVAL);
+        let mut fail_low_bot = create_chess_bot();
+        fail_low_bot.board = board;
+        fail_low_bot.search_core(1, 10_000, MAX_EVAL, 0, MAX_DEPTH_EXTENSIONS);
         assert_eq!(
-            bot.transposition_table.get(board.get_hash()).unwrap().bound,
+            fail_low_bot
+                .transposition_table
+                .get(board.get_hash())
+                .unwrap()
+                .bound,
             TTBound::UPPER
         );
+    }
+
+    #[test]
+    fn sorts_high_value_captures_before_quiet_moves() {
+        let board: Board = "4k3/8/8/3q4/4P3/8/8/4K3 w - - 0 1".parse().unwrap();
+        let mut bot = create_chess_bot();
+        bot.board = board;
+
+        let moves: Vec<ChessMove> = MoveGen::new_legal(&board).collect();
+        let sorted_moves = bot.sort_moves(moves);
+
+        assert_eq!(
+            sorted_moves[0],
+            ChessMove::new(chess::Square::E4, chess::Square::D5, None)
+        );
+    }
+
+    #[test]
+    fn extends_moves_that_give_check() {
+        let board: Board = "k7/8/8/8/8/8/q3R3/4K3 w - - 0 1".parse().unwrap();
+
+        let checking_move = ChessMove::new(chess::Square::E2, chess::Square::A2, None);
+        let quiet_move = ChessMove::new(chess::Square::E2, chess::Square::E3, None);
+
+        assert_eq!(ChessBot::depth_extension(board, checking_move), 1);
+        assert_eq!(ChessBot::depth_extension(board, quiet_move), -1);
     }
 
     #[test]
@@ -223,11 +371,43 @@ mod tests {
         let mut bot = create_chess_bot();
         let entry = TranspositionTableEntry {
             eval: 100,
-            depth: 1,
+            eval_depth: 1,
             bound: TTBound::LOWER,
+            move_depth: 0,
+            best_move: ChessMove::default()
         };
         bot.transposition_table.add(board.get_hash(), entry);
+        bot.board = board;
 
-        assert_eq!(bot.search_core(board, 1, -50, 50), 100);
+        assert_eq!(
+            bot.search_core(1, -50, 50, 0, MAX_DEPTH_EXTENSIONS),
+            100
+        );
+    }
+
+    #[test]
+    fn cached_mate_scores_are_adjusted_for_current_ply() {
+        let board = Board::default();
+        let mut bot = create_chess_bot();
+        let score_at_ply_one = MATE_EVAL_WHITE - 2;
+        let stored_score = score_to_tt(score_at_ply_one, 1);
+
+        bot.transposition_table.add(
+            board.get_hash(),
+            TranspositionTableEntry {
+                eval: stored_score,
+                eval_depth: 1,
+                bound: TTBound::EXACT,
+                move_depth: 0,
+                best_move: ChessMove::default()
+            },
+        );
+        bot.board = board;
+
+        assert_eq!(stored_score, MATE_EVAL_WHITE - 1);
+        assert_eq!(
+            bot.search_core(1, MIN_EVAL, MAX_EVAL, 3, MAX_DEPTH_EXTENSIONS),
+            MATE_EVAL_WHITE - 4
+        );
     }
 }
