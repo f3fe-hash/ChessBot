@@ -102,11 +102,11 @@ fn get_pst_index(i: u8, color: Color) -> usize {
 
 pub fn get_piece_value(piece: Option<Piece>, mvvlva: bool) -> i16 {
     match piece {
-        Some(Piece::Pawn) => 100,
-        Some(Piece::Knight) => 300,
-        Some(Piece::Bishop) => 320,
-        Some(Piece::Rook) => 500,
-        Some(Piece::Queen) => 900,
+        Some(Piece::Pawn) => PAWN_VALUE as i16,
+        Some(Piece::Knight) => KNIGHT_VALUE as i16,
+        Some(Piece::Bishop) => BISHOP_VALUE as i16,
+        Some(Piece::Rook) => ROOK_VALUE as i16,
+        Some(Piece::Queen) => QUEEN_VALUE as i16,
 
         Some(Piece::King) => {
             if mvvlva {
