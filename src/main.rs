@@ -1,7 +1,7 @@
 pub mod bot;
 
-use bot::eval::{MATE_EVAL_WHITE, MATE_SCORE_THRESHOLD};
-use bot::{SearchInfo, create_chess_bot};
+use crate::bot::eval::{MATE_EVAL_WHITE, MATE_SCORE_THRESHOLD};
+use crate::bot::{SearchInfo, create_chess_bot};
 use chess::{Board, BoardStatus, ChessMove, Color, MoveGen};
 use std::io::{self, BufRead, Write};
 use std::str::FromStr;

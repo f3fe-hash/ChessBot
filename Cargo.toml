@@ -9,3 +9,7 @@ chess = "3.2.0"
 [[bin]]
 name = "cli"
 path = "src/cli.rs"
+
+[[bin]]
+name = "tuner"
+path = "src/tuner.rs"
