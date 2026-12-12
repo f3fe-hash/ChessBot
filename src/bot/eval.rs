@@ -1,5 +1,4 @@
-use chess::ALL_SQUARES;
-use chess::{Board, Color, Piece};
+use chess::{Board, Color, Piece, Square};
 use std::time::Instant;
 
 const PAWN_VALUE: i32 = 100;
@@ -9,7 +8,9 @@ const ROOK_VALUE: i32 = 500;
 const QUEEN_VALUE: i32 = 900;
 
 const PIECE_VALUE_MULTIPLIER: i32 = 1;
-const PST_MULTIPLIER: i32 = 2;
+const PST_MULTIPLIER: i32 = 1;
+const MAX_PHASE: i32 = 24;
+const MOP_UP_BONUS_PER_STEP: i32 = 10;
 
 pub const MIN_EVAL: i32 = i32::MIN;
 pub const MAX_EVAL: i32 = i32::MAX;
@@ -24,11 +25,11 @@ const PAWN_MIDDLE_PST: [i32; 64] = [
     -35, -1, -20, -23, -15, 24, 38, -22, 0, 0, 0, 0, 0, 0, 0, 0,
 ];
 
-//const PAWN_END_PST: [i32; 64] = [
-//    0, 0, 0, 0, 0, 0, 0, 0, 178, 173, 158, 134, 147, 132, 165, 187, 94, 100, 85, 67, 56, 53, 82,
-//    84, 32, 24, 13, 5, -2, 4, 17, 17, 13, 9, -3, -7, -7, -8, 3, -1, 4, 7, -6, 1, 0, -5, -1, -8, 13,
-//    8, 8, 10, 13, 0, 2, -7, 0, 0, 0, 0, 0, 0, 0, 0,
-//];
+const PAWN_END_PST: [i32; 64] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 178, 173, 158, 134, 147, 132, 165, 187, 94, 100, 85, 67, 56, 53, 82,
+    84, 32, 24, 13, 5, -2, 4, 17, 17, 13, 9, -3, -7, -7, -8, 3, -1, 4, 7, -6, 1, 0, -5, -1, -8, 13,
+    8, 8, 10, 13, 0, 2, -7, 0, 0, 0, 0, 0, 0, 0, 0,
+];
 
 const KNIGHT_MIDDLE_PST: [i32; 64] = [
     -167, -89, -34, -49, 61, -97, -15, -107, -73, -41, 72, 36, 23, 62, 7, -17, -47, 60, 37, 65, 84,
@@ -36,12 +37,12 @@ const KNIGHT_MIDDLE_PST: [i32; 64] = [
     19, 17, 25, -16, -29, -53, -12, -3, -1, 18, -14, -19, -105, -21, -58, -33, -17, -28, -19, -23,
 ];
 
-//const KNIGHT_END_PST: [i32; 64] = [
-//    -58, -38, -13, -28, -31, -27, -63, -99, -25, -8, -25, -2, -9, -25, -24, -52, -24, -20, 10, 9,
-//    -1, -9, -19, -41, -17, 3, 22, 22, 22, 11, 8, -18, -18, -6, 16, 25, 16, 17, 4, -18, -23, -3, -1,
-//    15, 10, -3, -20, -22, -42, -20, -10, -5, -2, -20, -23, -44, -29, -51, -23, -15, -22, -18, -50,
-//    -64,
-//];
+const KNIGHT_END_PST: [i32; 64] = [
+    -58, -38, -13, -28, -31, -27, -63, -99, -25, -8, -25, -2, -9, -25, -24, -52, -24, -20, 10, 9,
+    -1, -9, -19, -41, -17, 3, 22, 22, 22, 11, 8, -18, -18, -6, 16, 25, 16, 17, 4, -18, -23, -3, -1,
+    15, 10, -3, -20, -22, -42, -20, -10, -5, -2, -20, -23, -44, -29, -51, -23, -15, -22, -18, -50,
+    -64,
+];
 
 const BISHOP_MIDDLE_PST: [i32; 64] = [
     -29, 4, -82, -37, -25, -42, 7, -8, -26, 16, -18, -13, 30, 59, 18, -47, -16, 37, 43, 40, 35, 50,
@@ -49,11 +50,11 @@ const BISHOP_MIDDLE_PST: [i32; 64] = [
     10, 4, 15, 16, 0, 7, 21, 33, 1, -33, -3, -14, -21, -13, -12, -39, -21,
 ];
 
-//const BISHOP_END_PST: [i32; 64] = [
-//    -14, -21, -11, -8, -7, -9, -17, -24, -8, -4, 7, -12, -3, -13, -4, -14, 2, -8, 0, -1, -2, 6, 0,
-//    4, -3, 9, 12, 9, 14, 10, 3, 2, -6, 3, 13, 19, 7, 10, -3, -9, -12, -3, 8, 10, 13, 3, -7, -15,
-//    -14, -18, -7, -1, 4, -9, -15, -27, -23, -9, -23, -5, -9, -16, -5, -17,
-//];
+const BISHOP_END_PST: [i32; 64] = [
+    -14, -21, -11, -8, -7, -9, -17, -24, -8, -4, 7, -12, -3, -13, -4, -14, 2, -8, 0, -1, -2, 6, 0,
+    4, -3, 9, 12, 9, 14, 10, 3, 2, -6, 3, 13, 19, 7, 10, -3, -9, -12, -3, 8, 10, 13, 3, -7, -15,
+    -14, -18, -7, -1, 4, -9, -15, -27, -23, -9, -23, -5, -9, -16, -5, -17,
+];
 
 const ROOK_MIDDLE_PST: [i32; 64] = [
     32, 42, 32, 51, 63, 9, 31, 43, 27, 32, 58, 62, 80, 67, 26, 44, -5, 19, 26, 36, 17, 45, 61, 16,
@@ -61,11 +62,11 @@ const ROOK_MIDDLE_PST: [i32; 64] = [
     -5, -33, -44, -16, -20, -9, -1, 11, -6, -71, -19, -13, 1, 17, 16, 7, -37, -26,
 ];
 
-//const ROOK_END_PST: [i32; 64] = [
-//    13, 10, 18, 15, 12, 12, 8, 5, 11, 13, 13, 11, -3, 3, 8, 3, 7, 7, 7, 5, 4, -3, -5, -3, 4, 3, 13,
-//    1, 2, 1, -1, 2, 3, 5, 8, 4, -5, -6, -8, -11, -4, 0, -5, -1, -7, -12, -8, -16, -6, -6, 0, 2, -9,
-//    -9, -11, -3, -9, 2, 3, -1, -5, -13, 4, -20,
-//];
+const ROOK_END_PST: [i32; 64] = [
+    13, 10, 18, 15, 12, 12, 8, 5, 11, 13, 13, 11, -3, 3, 8, 3, 7, 7, 7, 5, 4, -3, -5, -3, 4, 3, 13,
+    1, 2, 1, -1, 2, 3, 5, 8, 4, -5, -6, -8, -11, -4, 0, -5, -1, -7, -12, -8, -16, -6, -6, 0, 2, -9,
+    -9, -11, -3, -9, 2, 3, -1, -5, -13, 4, -20,
+];
 
 const QUEEN_MIDDLE_PST: [i32; 64] = [
     -28, 0, 29, 12, 59, 44, 43, 45, -24, -39, -5, 1, -16, 57, 28, 54, -13, -17, 7, 8, 29, 56, 47,
@@ -73,11 +74,11 @@ const QUEEN_MIDDLE_PST: [i32; 64] = [
     14, 5, -35, -8, 11, 2, 8, 15, -3, 1, -1, -18, -9, 10, -15, -25, -31, -50,
 ];
 
-//const QUEEN_END_PST: [i32; 64] = [
-//    -9, 22, 22, 27, 27, 19, 10, 20, -17, 20, 32, 41, 58, 25, 30, 0, -20, 6, 9, 49, 47, 35, 19, 9,
-//    3, 22, 24, 45, 57, 40, 57, 36, -18, 28, 19, 47, 31, 34, 39, 23, -16, -27, 15, 6, 9, 17, 10, 5,
-//    -22, -23, -30, -16, -16, -23, -36, -32, -33, -28, -22, -43, -5, -32, -20, -41,
-//];
+const QUEEN_END_PST: [i32; 64] = [
+    -9, 22, 22, 27, 27, 19, 10, 20, -17, 20, 32, 41, 58, 25, 30, 0, -20, 6, 9, 49, 47, 35, 19, 9,
+    3, 22, 24, 45, 57, 40, 57, 36, -18, 28, 19, 47, 31, 34, 39, 23, -16, -27, 15, 6, 9, 17, 10, 5,
+    -22, -23, -30, -16, -16, -23, -36, -32, -33, -28, -22, -43, -5, -32, -20, -41,
+];
 
 const KING_MIDDLE_PST: [i32; 64] = [
     -65, 23, 16, -15, -56, -34, 2, 13, 29, -1, -20, -7, -8, -4, -38, -29, -9, 24, 2, -16, -20, 6,
@@ -86,17 +87,71 @@ const KING_MIDDLE_PST: [i32; 64] = [
     14,
 ];
 
-//const KING_END_PST: [i32; 64] = [
-//    -74, -35, -18, -18, -11, 15, 4, -17, -12, 17, 14, 17, 17, 38, 23, 11, 10, 17, 23, 15, 20, 45,
-//    44, 13, -8, 22, 24, 27, 26, 33, 26, 3, -18, -4, 21, 24, 27, 23, 9, -11, -19, -3, 11, 21, 23,
-//    16, 7, -9, -27, -11, 4, 13, 14, 4, -5, -17, -53, -34, -21, -11, -28, -14, -24, -43,
-//];
+const KING_END_PST: [i32; 64] = [
+    -74, -35, -18, -18, -11, 15, 4, -17, -12, 17, 14, 17, 17, 38, 23, 11, 10, 17, 23, 15, 20, 45,
+    44, 13, -8, 22, 24, 27, 26, 33, 26, 3, -18, -4, 21, 24, 27, 23, 9, -11, -19, -3, 11, 21, 23,
+    16, 7, -9, -27, -11, 4, 13, 14, 4, -5, -17, -53, -34, -21, -11, -28, -14, -24, -43,
+];
 
 fn get_pst_index(i: u8, color: Color) -> usize {
     if color == Color::White {
         i as usize
     } else {
         (i ^ 56) as usize // Flips the bits for the ranks.
+    }
+}
+
+fn square_distance(a: Square, b: Square) -> i32 {
+    let file_distance = a.get_file().to_index().abs_diff(b.get_file().to_index());
+    let rank_distance = a.get_rank().to_index().abs_diff(b.get_rank().to_index());
+    file_distance.max(rank_distance) as i32
+}
+
+fn has_mating_material(board: Board, color: Color) -> bool {
+    let bishops = (board.pieces(Piece::Bishop) & board.color_combined(color)).popcnt();
+    let knights = (board.pieces(Piece::Knight) & board.color_combined(color)).popcnt();
+    let has_major_piece = (board.pieces(Piece::Queen) & board.color_combined(color)).popcnt() > 0
+        || (board.pieces(Piece::Rook) & board.color_combined(color)).popcnt() > 0;
+
+    has_major_piece || bishops >= 2 || (bishops > 0 && knights > 0)
+}
+
+fn mop_up_eval(board: Board, material: [i32; 2]) -> i32 {
+    if board.pieces(Piece::Pawn).popcnt() > 0 {
+        return 0;
+    }
+
+    let material_diff = material[0] - material[1];
+    if material_diff == 0 {
+        return 0;
+    }
+
+    let winning_color = if material_diff > 0 {
+        Color::White
+    } else {
+        Color::Black
+    };
+    if !has_mating_material(board, winning_color) {
+        return 0;
+    }
+
+    let losing_color = if winning_color == Color::White {
+        Color::Black
+    } else {
+        Color::White
+    };
+    let winning_king = board.king_square(winning_color);
+    let losing_king = board.king_square(losing_color);
+    let file = losing_king.get_file().to_index();
+    let rank = losing_king.get_rank().to_index();
+    let edge_distance = file.min(7 - file).min(rank).min(7 - rank) as i32;
+    let bonus = MOP_UP_BONUS_PER_STEP
+        * (7 - square_distance(winning_king, losing_king) + 3 - edge_distance);
+
+    if winning_color == Color::White {
+        bonus
+    } else {
+        -bonus
     }
 }
 
@@ -120,49 +175,81 @@ pub fn get_piece_value(piece: Option<Piece>, mvvlva: bool) -> i16 {
     }
 }
 
+pub(crate) fn is_en_passant_capture(board: Board, chess_move: chess::ChessMove) -> bool {
+    let Some(pawn_square) = board.en_passant() else {
+        return false;
+    };
+    if board.piece_on(chess_move.get_dest()).is_some() {
+        return false;
+    }
+
+    pawn_square.get_file() == chess_move.get_dest().get_file()
+        && pawn_square
+            .get_rank()
+            .to_index()
+            .abs_diff(chess_move.get_dest().get_rank().to_index())
+            == 1
+}
+
 pub fn evaluate(board: Board) -> i32 {
     // Scores are always from White's point of view.
+    let phase = (board.pieces(Piece::Knight).popcnt() as i32
+        + board.pieces(Piece::Bishop).popcnt() as i32
+        + 2 * board.pieces(Piece::Rook).popcnt() as i32
+        + 4 * board.pieces(Piece::Queen).popcnt() as i32)
+        .min(MAX_PHASE);
+    let endgame_phase = MAX_PHASE - phase;
     let mut eval = 0i32;
     let mut pawn_files = [[0u8; 8]; 2];
     let mut pawn_ranks = [[0u8; 8]; 2];
     let mut bishop_count = [0u8; 2];
     let mut rook_files = [[0u8; 8]; 2];
+    let mut material_by_side = [0i32; 2];
 
-    // One square scan keeps this allocation-free and avoids repeated board
-    // lookups for empty squares.
-    for (i, &sq) in ALL_SQUARES.iter().enumerate() {
-        let Some(piece) = board.piece_on(sq) else {
-            continue;
-        };
-        let Some(color) = board.color_on(sq) else {
-            continue;
-        };
-
+    // Iterate occupied squares only, avoiding lookups for empty squares.
+    for sq in *board.combined() {
+        let i = sq.to_index();
+        let piece = board.piece_on(sq).expect("occupied square has a piece");
+        let color = board.color_on(sq).expect("occupied square has a color");
         let side = if color == Color::White { 0 } else { 1 };
         let sign = if side == 0 { 1 } else { -1 };
         let pst_idx = get_pst_index(i as u8, color);
 
-        let (material, pst) = match piece {
+        let (material, midgame_pst, endgame_pst) = match piece {
             Piece::Pawn => {
                 let file = (i % 8) as usize;
                 let rank = (i / 8) as usize;
                 pawn_files[side][file] += 1;
                 pawn_ranks[side][file] |= 1 << rank;
-                (PAWN_VALUE, PAWN_MIDDLE_PST[pst_idx])
+                (PAWN_VALUE, PAWN_MIDDLE_PST[pst_idx], PAWN_END_PST[pst_idx])
             }
-            Piece::Knight => (KNIGHT_VALUE, KNIGHT_MIDDLE_PST[pst_idx]),
+            Piece::Knight => (
+                KNIGHT_VALUE,
+                KNIGHT_MIDDLE_PST[pst_idx],
+                KNIGHT_END_PST[pst_idx],
+            ),
             Piece::Bishop => {
                 bishop_count[side] += 1;
-                (BISHOP_VALUE, BISHOP_MIDDLE_PST[pst_idx])
+                (
+                    BISHOP_VALUE,
+                    BISHOP_MIDDLE_PST[pst_idx],
+                    BISHOP_END_PST[pst_idx],
+                )
             }
             Piece::Rook => {
                 rook_files[side][(i % 8) as usize] += 1;
-                (ROOK_VALUE, ROOK_MIDDLE_PST[pst_idx])
+                (ROOK_VALUE, ROOK_MIDDLE_PST[pst_idx], ROOK_END_PST[pst_idx])
             }
-            Piece::Queen => (QUEEN_VALUE, QUEEN_MIDDLE_PST[pst_idx]),
-            Piece::King => (0, KING_MIDDLE_PST[pst_idx]),
+            Piece::Queen => (
+                QUEEN_VALUE,
+                QUEEN_MIDDLE_PST[pst_idx],
+                QUEEN_END_PST[pst_idx],
+            ),
+            Piece::King => (0, KING_MIDDLE_PST[pst_idx], KING_END_PST[pst_idx]),
         };
 
+        let pst = (midgame_pst * phase + endgame_pst * endgame_phase) / MAX_PHASE;
+        material_by_side[side] += material;
         eval += sign * (material * PIECE_VALUE_MULTIPLIER + pst * PST_MULTIPLIER);
     }
 
@@ -246,7 +333,7 @@ pub fn evaluate(board: Board) -> i32 {
         }
     }
 
-    eval
+    eval + mop_up_eval(board, material_by_side)
 }
 
 fn quiescence_search_core(board: Board, alpha: i32, beta: i32, ply: u16) -> i32 {
@@ -313,10 +400,9 @@ fn quiescence_search_until(
         }
     }
 
-    let en_passant = board.en_passant();
     for legal_move in first_move.into_iter().chain(legal_moves) {
         let is_capture = board.piece_on(legal_move.get_dest()).is_some()
-            || en_passant == Some(legal_move.get_dest());
+            || is_en_passant_capture(board, legal_move);
         let is_promotion = legal_move.get_promotion().is_some();
 
         if !in_check && !is_capture && !is_promotion {
@@ -375,6 +461,51 @@ pub(crate) fn quiescence_search_until_with_window(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn starting_position_evaluation_is_balanced() {
+        assert_eq!(evaluate(Board::default()), 0);
+    }
+
+    #[test]
+    fn endgame_king_prefers_centralization() {
+        let centralized: Board = "7k/8/8/8/4K3/8/8/8 w - - 0 1".parse().unwrap();
+        let uncentralized: Board = "7k/8/8/8/8/8/8/K7 w - - 0 1".parse().unwrap();
+
+        assert!(evaluate(centralized) > evaluate(uncentralized));
+    }
+
+    #[test]
+    fn a_bad_piece_square_does_not_erase_a_knights_material_value() {
+        let board: Board = "4k3/8/8/8/8/8/8/N3K3 w - - 0 1".parse().unwrap();
+
+        assert!(evaluate(board) >= 200);
+    }
+
+    #[test]
+    fn mop_up_evaluation_rewards_king_approach() {
+        let close: Board = "4k3/8/8/4K3/8/8/8/7Q w - - 0 1".parse().unwrap();
+        let far: Board = "4k3/8/8/8/8/8/8/K6Q w - - 0 1".parse().unwrap();
+
+        assert!(evaluate(close) > evaluate(far));
+    }
+
+    #[test]
+    fn mop_up_evaluation_rewards_driving_the_losing_king_to_the_edge() {
+        let edge: Board = "4k3/8/8/4K3/8/8/8/7Q w - - 0 1".parse().unwrap();
+        let center: Board = "8/8/8/1k2K3/8/8/8/7Q w - - 0 1".parse().unwrap();
+
+        assert!(mop_up_eval(edge, [900, 0]) > mop_up_eval(center, [900, 0]));
+    }
+
+    #[test]
+    fn mop_up_evaluation_does_not_apply_to_pawn_or_insufficient_mating_material() {
+        let pawn_endgame: Board = "7k/8/8/8/8/8/P7/K7 w - - 0 1".parse().unwrap();
+        let lone_knight: Board = "7k/8/8/8/8/8/8/KN6 w - - 0 1".parse().unwrap();
+
+        assert_eq!(mop_up_eval(pawn_endgame, [100, 0]), 0);
+        assert_eq!(mop_up_eval(lone_knight, [300, 0]), 0);
+    }
 
     #[test]
     fn searches_captures_past_the_nominal_leaf() {
