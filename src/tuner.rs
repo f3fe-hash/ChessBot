@@ -27,7 +27,7 @@ use std::{collections::BTreeMap, fs, io, path::Path};
 // -----------------------------------------------------------------------------
 
 /// Number of SPSA update steps in one tuning run.
-pub const MAX_ITERATIONS: usize = 192;
+pub const MAX_ITERATIONS: usize = 32;
 
 /// Number of games (or independent test positions) used for each +/- trial.
 pub const GAMES_PER_TRIAL: usize = 4;
@@ -46,7 +46,7 @@ pub const SPSA_STABILITY: f64 = 20.0;
 pub const GRADIENT_CLIP: f64 = 4.0;
 
 /// Stop after this many iterations without a new incumbent.
-pub const NO_IMPROVEMENT_PATIENCE: usize = 64;
+pub const NO_IMPROVEMENT_PATIENCE: usize = 16;
 
 /// Stop when the scheduled normalized update becomes smaller than this.
 pub const MIN_UPDATE_SIZE: f64 = 0.000_01;

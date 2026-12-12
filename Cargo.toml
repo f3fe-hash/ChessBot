@@ -13,3 +13,7 @@ path = "src/cli.rs"
 [[bin]]
 name = "tuner"
 path = "src/tuner.rs"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
