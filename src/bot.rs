@@ -515,14 +515,13 @@ impl ChessBot {
         }
 
         if depth == 0 {
-            return eval::quiescence_search_until_with_window(
+            return Some(eval::quiescence_search_until_with_window(
                 self.board,
                 alpha,
                 beta,
                 ply,
-                deadline,
                 nodes_searched,
-            );
+            ));
         }
 
         let board_color = self.board.side_to_move();
