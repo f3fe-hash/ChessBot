@@ -42,19 +42,21 @@ enum TTBound {
 const CAPTURE_MULTIPLIER: i16 = 1;
 const CHECK_EXTENSION: u8 = 0;
 const LMR_BASE_REDUCTION: u8 = 2;
-const LMR_DEPTH_OFFSET: u8 = 4;
-const LMR_DIVISOR: u32 = 20;
-const LMR_MAX_REDUCTION: u8 = 3;
+const LMR_DEPTH_OFFSET: u8 = 1;
+const LMR_DIVISOR: u32 = 42;
+const LMR_MAX_REDUCTION: u8 = 1;
 const LMR_MIN_DEPTH: u8 = 2;
-const LMR_MIN_MOVE_INDEX: usize = 9;
-const LMR_MOVE_INDEX_OFFSET: usize = 1;
-const MAX_DEPTH_EXTENSIONS: u8 = 9;
-const OPENING_BOOK_MOVE_BONUS: i16 = 824;
+const LMR_MIN_MOVE_INDEX: usize = 2;
+const LMR_MOVE_INDEX_OFFSET: usize = 4;
+const MAX_DEPTH_EXTENSIONS: u8 = 1;
+const OPENING_BOOK_MOVE_BONUS: i16 = 196;
 const PROMOTION_EXTENSION: u8 = 3;
 const PROMOTION_MULTIPLIER: i16 = 2;
 const SEVENTH_RANK_EXTENSION: u8 = 0;
 const TRANSPOSITION_TABLE_SIZE: usize = 65536;
-const TT_MOVE_DEPTH_MULTIPLIER: i16 = 192;
+const TT_MOVE_DEPTH_MULTIPLIER: i16 = 275;
+const KILLER_BONUS: u16 = 1000;
+
 
 /// Runtime search parameters. Existing public search methods retain the
 /// original defaults; the tuner scopes candidate values around each search.
@@ -270,15 +272,21 @@ impl ChessBot {
         }
 
         // TT
-        let mut tt_score: i16 = 0;
+        let mut tt_score: u16 = 0;
         if let Some(entry) = tt_entry
             && entry.best_move == *chess_move
         {
             tt_score = params
                 .tt_move_depth_multiplier
-                .saturating_mul(entry.move_depth as i16);
+                .saturating_mul(entry.move_depth as i16) as u16;
+
+            // Killer moves
+            if self.board.piece_on(chess_move.get_dest()) == None {
+                tt_score += KILLER_BONUS;
+            }
         }
 
+        // Book moves
         let book_score = if book_moves.contains(chess_move) {
             params.opening_book_move_bonus
         } else {
@@ -286,7 +294,7 @@ impl ChessBot {
         };
 
         mvv_lva_score
-            .saturating_add(tt_score)
+            .saturating_add(tt_score as i16)
             .saturating_add(book_score)
     }
 

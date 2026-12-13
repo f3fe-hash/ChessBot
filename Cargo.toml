@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-chess = "3.2.0"
+chess = { version = "3.2", default-features = false }
 
 [[bin]]
 name = "cli"
@@ -17,3 +17,13 @@ path = "src/tuner.rs"
 [profile.release]
 lto = "fat"
 codegen-units = 1
+panic = "abort"
+opt-level = 3
+
+[profile.dev]
+incremental = true
+debug = "line-tables-only"
+
+[profile.test]
+incremental = true
+debug = "line-tables-only"

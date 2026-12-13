@@ -29,16 +29,18 @@ use std::{collections::BTreeMap, fs, io, path::Path};
 /// Number of SPSA update steps in one tuning run.
 pub const MAX_ITERATIONS: usize = 32;
 
-/// Number of games (or independent test positions) used for each +/- trial.
+/// Number of paired opening seeds used for each +/- trial. The chess objective
+/// plays each seed twice (candidate as White and Black), so each trial evaluates
+/// 2 * GAMES_PER_TRIAL actual games.
 pub const GAMES_PER_TRIAL: usize = 4;
 
 /// Number of games used to re-score the final incumbent.
 pub const FINAL_VALIDATION_GAMES: usize = 24;
 
 /// SPSA gain parameters.
-pub const SPSA_A: f64 = 0.25;
+pub const SPSA_A: f64 = 0.30;
 pub const SPSA_C: f64 = 0.10;
-pub const SPSA_ALPHA: f64 = 0.602;
+pub const SPSA_ALPHA: f64 = 0.200;
 pub const SPSA_GAMMA: f64 = 0.101;
 pub const SPSA_STABILITY: f64 = 20.0;
 
@@ -467,10 +469,19 @@ impl SmartTuner {
         let mut current = self.space.encode_initial();
         let mut best = current.clone();
 
+        // Use one fixed, paired training set for every candidate. Comparing
+        // candidates evaluated on different openings makes the incumbent drift
+        // toward lucky samples rather than genuinely stronger parameters.
+        let training_seed = self.seed ^ 0xA076_1D64_78BD_642F;
+
         println!("Starting initial evaluation...");
 
-        let mut best_score =
-            self.evaluate(&objective, &self.space.decode(&best), 0, GAMES_PER_TRIAL);
+        let mut best_score = self.evaluate(
+            &objective,
+            &self.space.decode(&best),
+            training_seed,
+            GAMES_PER_TRIAL,
+        );
 
         let mut evaluations = GAMES_PER_TRIAL as u64;
         let mut last_improvement = 0usize;
@@ -506,15 +517,16 @@ impl SmartTuner {
             let plus_values = self.space.decode(&plus_unit);
             let minus_values = self.space.decode(&minus_unit);
 
-            let trial_seed = self.seed ^ (iteration as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-
-            // Mirrored trials use identical game seeds and run simultaneously.
+            // Mirrored trials use exactly the same openings and colors. Keep
+            // this seed bank fixed across iterations so incumbent comparisons
+            // are paired and meaningful; final validation uses a separate bank.
             let (plus_score, minus_score) = thread::scope(|scope| {
-                let plus = scope
-                    .spawn(|| self.evaluate(&objective, &plus_values, trial_seed, GAMES_PER_TRIAL));
+                let plus = scope.spawn(|| {
+                    self.evaluate(&objective, &plus_values, training_seed, GAMES_PER_TRIAL)
+                });
 
                 let minus = scope.spawn(|| {
-                    self.evaluate(&objective, &minus_values, trial_seed, GAMES_PER_TRIAL)
+                    self.evaluate(&objective, &minus_values, training_seed, GAMES_PER_TRIAL)
                 });
 
                 (
@@ -539,11 +551,22 @@ impl SmartTuner {
                 last_improvement = iteration;
             }
 
-            // SPSA gradient estimate in normalized [0, 1] coordinates.
-            let denominator = 2.0 * c_k;
-
+            // SPSA gradient estimate in normalized coordinates. Use the
+            // *decoded* displacement, not blindly `2*c_k`: integer parameters
+            // are rounded, bounded parameters can hit an edge, and the TT size
+            // is quantized to powers of two. The old denominator biased these
+            // gradients and could divide by a step that never changed a value.
             for index in 0..current.len() {
-                let gradient = ((plus_score - minus_score) / (denominator * perturbation[index]))
+                let range = self.space.specs[index].max - self.space.specs[index].min;
+                let effective_delta = (plus_values[index] - minus_values[index]) / range;
+
+                // Quantization can make both trials identical. Such a coordinate
+                // contains no gradient information this iteration.
+                if effective_delta.abs() <= f64::EPSILON {
+                    continue;
+                }
+
+                let gradient = ((plus_score - minus_score) / effective_delta)
                     .clamp(-GRADIENT_CLIP, GRADIENT_CLIP);
 
                 current[index] = (current[index] + a_k * gradient).clamp(0.0, 1.0);
@@ -1059,9 +1082,10 @@ fn play_game(
         let mv = bot::with_engine_params(engine_params, || {
             engine.search_moves(board, SEARCH_TIMELIMIT_MS)
         });
-        if !MoveGen::new_legal(&board).any(|legal| legal == mv) {
-            return if is_candidate_turn { -1.0 } else { 1.0 };
-        }
+        // `search_moves` selects from its own legal-move list. Re-generating
+        // every legal move here doubled move-generation work at every ply; keep
+        // the invariant check in debug builds without taxing release matches.
+        debug_assert!(MoveGen::new_legal(&board).any(|legal| legal == mv));
         let mut next = Board::default();
         board.make_move(mv, &mut next);
         board = next;
