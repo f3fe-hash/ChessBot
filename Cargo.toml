@@ -5,6 +5,8 @@ edition = "2024"
 
 [dependencies]
 chess = { version = "3.2", default-features = false }
+rand = "0.8"
+half = "2"
 
 [[bin]]
 name = "cli"
@@ -13,6 +15,10 @@ path = "src/cli.rs"
 [[bin]]
 name = "tuner"
 path = "src/tuner.rs"
+
+[[bin]]
+name = "testing"
+path = "src/testing.rs"
 
 [profile.release]
 lto = "fat"

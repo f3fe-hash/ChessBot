@@ -8,7 +8,7 @@ const DOUBLED_PAWN_PENALTY: i32 = 18;
 const ISOLATED_PAWN_PENALTY: i32 = 8;
 const KING_MVVLVA_VALUE: i32 = 1492;
 const KNIGHT_VALUE: i32 = 280;
-const MAX_PHASE: i32 = 19;
+const MAX_PHASE: i32 = 32;
 const MOP_UP_BONUS_PER_STEP: i32 = 6;
 const PASSED_PAWN_BONUS_0: i32 = 33;
 const PASSED_PAWN_BONUS_1: i32 = 69;
@@ -385,14 +385,20 @@ pub(crate) fn is_en_passant_capture(board: Board, chess_move: chess::ChessMove) 
         && destination.get_rank().to_index() as i8 - source.get_rank().to_index() as i8 == direction
 }
 
-pub fn evaluate(board: Board) -> i32 {
+pub fn get_endgame_phase(board: Board) -> i32 {
     let params = active_eval_params();
-    // Scores are always from White's point of view.
-    let phase = (params.phase_weights[0] * board.pieces(Piece::Knight).popcnt() as i32
+    (params.phase_weights[0] * board.pieces(Piece::Knight).popcnt() as i32
         + params.phase_weights[1] * board.pieces(Piece::Bishop).popcnt() as i32
         + params.phase_weights[2] * board.pieces(Piece::Rook).popcnt() as i32
         + params.phase_weights[3] * board.pieces(Piece::Queen).popcnt() as i32)
-        .min(params.max_phase);
+        .min(params.max_phase)
+}
+
+pub fn evaluate(board: Board) -> i32 {
+    let params = active_eval_params();
+    // Scores are always from White's point of view.
+    let phase = get_endgame_phase(board);
+
     let mut eval = 0i32;
     let mut pawn_files = [[0u8; 8]; 2];
     let mut pawn_ranks = [[0u8; 8]; 2];
@@ -544,7 +550,12 @@ pub fn evaluate(board: Board) -> i32 {
         }
     }
 
-    eval + mop_up_eval(board, material_by_side)
+    let mut mop_up = 0;
+    if phase > 16 {
+        mop_up = mop_up_eval(board, material_by_side);
+    }
+
+    eval + mop_up
 }
 
 fn quiescence_search_core(board: Board, alpha: i32, beta: i32, ply: u16) -> i32 {
