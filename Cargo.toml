@@ -20,6 +20,10 @@ path = "src/tuner.rs"
 name = "testing"
 path = "src/testing.rs"
 
+[[bin]]
+name = "tournament"
+path = "src/tournament.rs"
+
 [profile.release]
 lto = "fat"
 codegen-units = 1

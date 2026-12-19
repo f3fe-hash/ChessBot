@@ -109,9 +109,9 @@ fn main() {
                 }
                 println!("{}", render_board(&board));
             }
-            "expost-fen" | "export-fen" => {
+            "export-fen" => {
                 if !argument.is_empty() {
-                    println!("Usage: expost-fen");
+                    println!("Usage: export-fen");
                     continue;
                 }
                 println!("{}", board);

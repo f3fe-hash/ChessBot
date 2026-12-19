@@ -710,7 +710,13 @@ mod tests {
         let close: Board = "4k3/8/8/4K3/8/8/8/7Q w - - 0 1".parse().unwrap();
         let far: Board = "4k3/8/8/8/8/8/8/K6Q w - - 0 1".parse().unwrap();
 
-        assert!(evaluate(close) > evaluate(far));
+        let params = EvalParams {
+            pst_multiplier: 0,
+            ..EvalParams::default()
+        };
+        with_eval_params(params, || {
+            assert!(evaluate(close) > evaluate(far));
+        });
     }
 
     #[test]

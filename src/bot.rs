@@ -4,8 +4,10 @@ pub mod eval;
 #[path = "bot/opening_book.rs"]
 mod opening_book;
 
-use chess::{Board, CacheTable, ChessMove, Color, MoveGen, Piece, BitBoard};
-use eval::{get_endgame_phase, MATE_EVAL_BLACK, MATE_EVAL_WHITE, MATE_SCORE_THRESHOLD, MAX_EVAL, MIN_EVAL};
+use chess::{Board, CacheTable, ChessMove, Color, MoveGen, Piece};
+use eval::{
+    MATE_EVAL_BLACK, MATE_EVAL_WHITE, MATE_SCORE_THRESHOLD, MAX_EVAL, MIN_EVAL, get_endgame_phase,
+};
 use opening_book::opening_book;
 use std::cmp::Reverse;
 use std::time::{Duration, Instant};
@@ -55,7 +57,6 @@ const SEVENTH_RANK_EXTENSION: u8 = 1;
 const TRANSPOSITION_TABLE_SIZE: usize = 131072;
 const TT_MOVE_DEPTH_MULTIPLIER: i16 = 300;
 const KILLER_BONUS: u16 = 1000;
-
 
 /// Runtime search parameters. Existing public search methods retain the
 /// original defaults; the tuner scopes candidate values around each search.
@@ -169,8 +170,6 @@ struct TranspositionTableEntry {
     eval: i32,
     eval_depth: u8,
     bound: TTBound,
-
-    move_depth: u8,
     best_move: ChessMove,
 }
 
@@ -192,7 +191,6 @@ pub fn create_chess_bot_with_params(params: BotParams) -> ChessBot {
             eval: 0,
             eval_depth: 0,
             bound: TTBound::None,
-            move_depth: 0,
             best_move: ChessMove::default(),
         },
     );
@@ -239,123 +237,297 @@ fn is_insufficient_material(board: Board) -> bool {
 }
 
 impl ChessBot {
-    fn endgame_bonuses(
-        &self,
-        _chess_move: &ChessMove,
-    ) -> i16 {
+    fn endgame_bonuses(&self, chess_move: &ChessMove) -> i16 {
+        // Simulate the candidate move.
+        let board = self.board.make_move_new(*chess_move);
+
         let phase = get_endgame_phase(self.board);
 
-        // Only calculate bonuses in the endgame.
         if phase <= 16 {
             return 0;
         }
 
-        let pawns = self.board.pieces(Piece::Pawn).popcnt();
-        let knights = self.board.pieces(Piece::Knight).popcnt();
-        let bishops = self.board.pieces(Piece::Bishop).popcnt();
-        let rooks = self.board.pieces(Piece::Rook).popcnt();
-        let queens = self.board.pieces(Piece::Queen).popcnt();
+        // Identify the attacking and defending sides.
+        let attacker = !board.side_to_move();
+        let attacker_pieces = board.color_combined(attacker);
+        let defender_pieces = board.color_combined(board.side_to_move());
 
-        // Only consider endgames without pawns or minor pieces.
-        if pawns != 0 || knights != 0 || bishops != 0 {
+        let pawns = board.pieces(Piece::Pawn).popcnt();
+
+        // Pawn endgames are handled by other evaluation methods.
+        if pawns != 0 {
             return 1;
         }
 
-        // Queen vs king endgame.
-        if queens == 1 && rooks == 0 {
-            let queen_pos = self.board.pieces(Piece::Queen)
-                .into_iter()
-                .next()
-                .unwrap();
+        // Collect the attacking pieces.
+        let queens = (board.pieces(Piece::Queen) & attacker_pieces).popcnt();
+        let rooks = (board.pieces(Piece::Rook) & attacker_pieces).popcnt();
+        let bishops = (board.pieces(Piece::Bishop) & attacker_pieces).popcnt();
+        let knights = (board.pieces(Piece::Knight) & attacker_pieces).popcnt();
 
-            // Find the enemy king.
-            let enemy_color = !self.board.side_to_move();
+        let heavy_pieces = queens + rooks;
 
-            let enemy_king = (
-                self.board.color_combined(enemy_color).clone()
-                    & self.board.pieces(Piece::King).clone()
-            )
+        // Find both kings.
+        let attacking_king = (board.pieces(Piece::King) & attacker_pieces)
             .into_iter()
             .next()
             .unwrap();
 
-            let dx = (queen_pos.get_file().to_index() as i32
-                - enemy_king.get_file().to_index() as i32).abs();
+        let defending_king = (board.pieces(Piece::King) & defender_pieces)
+            .into_iter()
+            .next()
+            .unwrap();
 
-            let dy = (queen_pos.get_rank().to_index() as i32
-                - enemy_king.get_rank().to_index() as i32).abs();
+        // Calculate king distances.
+        let king_dx = (attacking_king.get_file().to_index() as i32
+            - defending_king.get_file().to_index() as i32)
+            .abs();
 
-            // Knight's move distance: 2 files and 1 rank, or vice versa.
-            if (dx == 2 && dy == 1) || (dx == 1 && dy == 2) {
-                return 530;
+        let king_dy = (attacking_king.get_rank().to_index() as i32
+            - defending_king.get_rank().to_index() as i32)
+            .abs();
+
+        let king_distance = king_dx.max(king_dy);
+
+        // Distance of the defending king from the nearest board edge.
+        let enemy_file = defending_king.get_file().to_index() as i32;
+        let enemy_rank = defending_king.get_rank().to_index() as i32;
+
+        let edge_distance = enemy_file
+            .min(7 - enemy_file)
+            .min(enemy_rank)
+            .min(7 - enemy_rank);
+
+        // Encourage driving the enemy king toward the edge.
+        let edge_bonus = (3 - edge_distance).max(0) * 35;
+
+        // Encourage bringing the attacking king closer.
+        let king_approach_bonus = (7 - king_distance).max(0) * 15;
+
+        // Collect all attacking heavy pieces.
+        let heavy_positions: Vec<_> = (board.pieces(Piece::Queen) & attacker_pieces)
+            .into_iter()
+            .chain((board.pieces(Piece::Rook) & attacker_pieces).into_iter())
+            .collect();
+
+        // Count heavy pieces controlling the enemy king's rank or file.
+        let mut king_restriction = 0;
+
+        for pos in &heavy_positions {
+            let dx = (pos.get_file().to_index() as i32 - enemy_file).abs();
+
+            let dy = (pos.get_rank().to_index() as i32 - enemy_rank).abs();
+
+            if dx == 0 || dy == 0 {
+                king_restriction += 1;
             }
-
-            return 500;
         }
 
-        // Ladder-mate endgame.
-        if rooks + queens >= 2 {
-            // Combine all rooks and queens.
-            let heavy_pieces = self.board.pieces(Piece::Rook)
-                .into_iter()
-                .chain(self.board.pieces(Piece::Queen).into_iter());
+        let restriction_bonus = king_restriction.min(2) * 35;
 
-            let positions: Vec<_> = heavy_pieces.collect();
+        // Check whether the candidate move gives check.
+        let check_bonus = if board.checkers().popcnt() > 0 {
+            100
+        } else {
+            0
+        };
 
-            // Check every pair of heavy pieces.
-            for i in 0..positions.len() {
-                for j in (i + 1)..positions.len() {
-                    let dx = (positions[i].get_file().to_index() as i32
-                        - positions[j].get_file().to_index() as i32).abs();
+        let mut bonus: i32 = 0;
 
-                    let dy = (positions[i].get_rank().to_index() as i32
-                        - positions[j].get_rank().to_index() as i32).abs();
+        // ---------------------------------------------------------
+        // Queen versus king.
+        // ---------------------------------------------------------
 
-                    // Diagonal displacement of (2, 2).
+        if queens == 1 && rooks == 0 && bishops == 0 && knights == 0 {
+            bonus += 500;
+
+            // Drive the enemy king toward the edge.
+            bonus += edge_bonus * 2;
+
+            // Bring the attacking king closer.
+            bonus += king_approach_bonus;
+
+            // Reward queen restriction.
+            bonus += restriction_bonus;
+
+            // Reward particularly restrictive queen positions.
+            if king_distance <= 2 {
+                bonus += 60;
+            }
+
+            // Queen near the enemy king can control escape squares.
+            let queen_pos = heavy_positions[0];
+
+            let dx = (queen_pos.get_file().to_index() as i32 - enemy_file).abs();
+
+            let dy = (queen_pos.get_rank().to_index() as i32 - enemy_rank).abs();
+
+            if dx.max(dy) <= 2 {
+                bonus += 80;
+            }
+
+            return (bonus + check_bonus).min(2000) as i16;
+        }
+
+        // ---------------------------------------------------------
+        // Rook versus king.
+        // ---------------------------------------------------------
+
+        if rooks == 1 && queens == 0 && bishops == 0 && knights == 0 {
+            bonus += 300;
+
+            bonus += edge_bonus * 2;
+            bonus += king_approach_bonus;
+            bonus += restriction_bonus;
+
+            let rook_pos = heavy_positions[0];
+
+            let rook_dx = (rook_pos.get_file().to_index() as i32 - enemy_file).abs();
+
+            let rook_dy = (rook_pos.get_rank().to_index() as i32 - enemy_rank).abs();
+
+            // Rook aligned with the enemy king.
+            if rook_dx == 0 || rook_dy == 0 {
+                bonus += 100;
+            }
+
+            // Rook and king working together.
+            if king_distance <= 2 {
+                bonus += 80;
+            }
+
+            return (bonus + check_bonus).min(2000) as i16;
+        }
+
+        // ---------------------------------------------------------
+        // Two rooks / two queens / queen and rook.
+        // ---------------------------------------------------------
+
+        if heavy_pieces >= 2 {
+            bonus += 600;
+
+            bonus += edge_bonus * 2;
+            bonus += king_approach_bonus;
+            bonus += restriction_bonus;
+
+            // Look for coordinated heavy pieces.
+            for i in 0..heavy_positions.len() {
+                for j in (i + 1)..heavy_positions.len() {
+                    let dx = (heavy_positions[i].get_file().to_index() as i32
+                        - heavy_positions[j].get_file().to_index() as i32)
+                        .abs();
+
+                    let dy = (heavy_positions[i].get_rank().to_index() as i32
+                        - heavy_positions[j].get_rank().to_index() as i32)
+                        .abs();
+
+                    // Pieces separated diagonally.
                     if dx == 2 && dy == 2 {
-                        return 650;
+                        bonus += 100;
+                    }
+
+                    // Pieces controlling the same rank or file.
+                    if dx == 0 || dy == 0 {
+                        bonus += 50;
+                    }
+
+                    // Encourage pieces to remain near one another.
+                    if dx.max(dy) <= 3 {
+                        bonus += 35;
                     }
                 }
             }
 
-            return 600;
+            // Reward heavy-piece coordination with the king.
+            if king_distance <= 3 {
+                bonus += 75;
+            }
+
+            return (bonus + check_bonus).min(2500) as i16;
         }
 
-        // King and rook endgame.
-        if rooks == 1 && queens == 0 {
-            let rook_pos = self.board.pieces(Piece::Rook)
+        // ---------------------------------------------------------
+        // Two bishops versus king.
+        // ---------------------------------------------------------
+
+        if bishops >= 2 && knights == 0 {
+            bonus += 450;
+
+            bonus += edge_bonus * 2;
+            bonus += king_approach_bonus;
+
+            // Two bishops can control both square colors.
+            if edge_distance <= 1 {
+                bonus += 150;
+            }
+
+            if king_distance <= 2 {
+                bonus += 100;
+            }
+
+            return (bonus + check_bonus).min(2000) as i16;
+        }
+
+        // ---------------------------------------------------------
+        // Bishop and knight versus king.
+        // ---------------------------------------------------------
+
+        if bishops >= 1 && knights >= 1 {
+            bonus += 400;
+
+            bonus += king_approach_bonus;
+
+            let bishop_pos = (board.pieces(Piece::Bishop) & attacker_pieces)
                 .into_iter()
                 .next()
                 .unwrap();
 
-            // Find the king belonging to the rook's side.
-            let rook_color = if (self.board.color_combined(Color::White)
-                & BitBoard::from_square(rook_pos)).popcnt() != 0
-            {
-                Color::White
-            } else {
-                Color::Black
-            };
+            // Determine the bishop's square color.
+            let bishop_file = bishop_pos.get_file().to_index() as i32;
+            let bishop_rank = bishop_pos.get_rank().to_index() as i32;
 
-            let king_pos = (
-                self.board.color_combined(rook_color).clone()
-                    & self.board.pieces(Piece::King).clone()
-            )
-            .into_iter()
-            .next()
-            .unwrap();
+            let bishop_color = (bishop_file + bishop_rank) % 2;
 
-            let same_rank = king_pos.get_rank() == rook_pos.get_rank();
-            let same_file = king_pos.get_file() == rook_pos.get_file();
+            // The bishop and knight mate most naturally in corners
+            // matching the bishop's square color.
+            let corners = [(0, 0), (0, 7), (7, 0), (7, 7)];
 
-            if same_rank || same_file {
-                return 325;
+            let mut correct_corner_distance = 14;
+
+            for (file, rank) in corners {
+                if (file + rank) % 2 == bishop_color {
+                    let dx = (enemy_file - file).abs();
+                    let dy = (enemy_rank - rank).abs();
+
+                    correct_corner_distance = correct_corner_distance.min(dx.max(dy));
+                }
             }
 
-            return 300;
+            // Encourage driving the king toward a mating corner.
+            bonus += (7 - correct_corner_distance).max(0) * 45;
+
+            if correct_corner_distance <= 1 {
+                bonus += 200;
+            }
+
+            if king_distance <= 2 {
+                bonus += 100;
+            }
+
+            return (bonus + check_bonus).min(2000) as i16;
         }
 
-        100
+        // ---------------------------------------------------------
+        // General king opposition and mating coordination.
+        // ---------------------------------------------------------
+
+        if heavy_pieces > 0 || bishops > 0 || knights > 0 {
+            bonus += edge_bonus;
+            bonus += king_approach_bonus;
+            bonus += restriction_bonus;
+        }
+
+        (bonus + check_bonus).clamp(1, 1500) as i16
     }
 
     fn eval_move(
@@ -396,7 +568,7 @@ impl ChessBot {
         {
             tt_score = params
                 .tt_move_depth_multiplier
-                .saturating_mul(entry.move_depth as i16) as u16;
+                .saturating_mul(entry.eval_depth as i16) as u16;
 
             // Killer moves
             if self.board.piece_on(chess_move.get_dest()) == None {
@@ -538,24 +710,6 @@ impl ChessBot {
             history.push(current_hash);
         }
         history
-    }
-
-    /// Searches independent root moves on a bounded number of worker threads.
-    /// Each worker owns its board and transposition table, avoiding shared-TT locks.
-    /// Uses the same alpha-beta search path as the serial engine. The previous
-    /// root-split implementation discarded worker transposition tables, skipped
-    /// root move ordering, and produced truncated PVs. Until a shared/mergeable
-    /// worker-TT design is available, correctness and useful iterative-deepening
-    /// reuse are preferable to that parallel implementation.
-    fn search_iteration_parallel(
-        &mut self,
-        board: Board,
-        depth: u8,
-        deadline: Option<Instant>,
-        nodes_searched: &mut u64,
-        repetitions_found: &mut u64,
-    ) -> Option<i32> {
-        self.search_iteration(board, depth, deadline, nodes_searched, repetitions_found)
     }
 
     fn search_iteration(
@@ -839,7 +993,6 @@ impl ChessBot {
                     eval: score_to_tt(best_eval, ply),
                     eval_depth: depth,
                     bound,
-                    move_depth: depth,
                     best_move,
                 },
             );
@@ -871,7 +1024,7 @@ impl ChessBot {
         let mut nodes_searched = 0;
         let mut repetitions_found = 0;
         let score = self
-            .search_iteration_parallel(
+            .search_iteration(
                 board,
                 depth,
                 None,
@@ -913,7 +1066,7 @@ impl ChessBot {
         let mut repetitions_found = 0;
         for current_depth in 1..=depth {
             let score = self
-                .search_iteration_parallel(
+                .search_iteration(
                     board,
                     current_depth,
                     None,
@@ -972,7 +1125,7 @@ impl ChessBot {
         let mut repetitions_found = 0;
 
         loop {
-            let result = self.search_iteration_parallel(
+            let result = self.search_iteration(
                 board,
                 depth,
                 Some(deadline),
@@ -1275,7 +1428,6 @@ mod tests {
             eval: 100,
             eval_depth: 1,
             bound: TTBound::Lower,
-            move_depth: 0,
             best_move: ChessMove::default(),
         };
         bot.transposition_table.add(board.get_hash(), entry);
@@ -1300,7 +1452,6 @@ mod tests {
                 eval: stored_score,
                 eval_depth: 1,
                 bound: TTBound::Exact,
-                move_depth: 0,
                 best_move: ChessMove::default(),
             },
         );
@@ -1395,5 +1546,29 @@ mod tests {
         let mut bot = create_chess_bot();
 
         assert_eq!(bot.search_moves(board, 100), ChessMove::default());
+    }
+
+    #[test]
+    fn mate_score_conversion_is_symmetric_for_black() {
+        let stored = score_to_tt(MATE_EVAL_BLACK + 3, 4);
+
+        assert_eq!(stored, MATE_EVAL_BLACK - 1);
+        assert_eq!(score_from_tt(stored, 4), MATE_EVAL_BLACK + 3);
+    }
+
+    #[test]
+    fn fixed_depth_callback_can_cancel_remaining_iterations() {
+        let board = Board::default();
+        let mut bot = create_chess_bot();
+        let mut reported_depths = Vec::new();
+
+        let best_move = bot.search_best_move_with_info(board, 5, |info| {
+            reported_depths.push(info.depth);
+            false
+        });
+
+        assert!(MoveGen::new_legal(&board).any(|legal_move| legal_move == best_move));
+        assert_eq!(reported_depths, vec![1]);
+        assert_eq!(bot.last_search_stats().completed_depth, 1);
     }
 }

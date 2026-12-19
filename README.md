@@ -100,6 +100,18 @@ cargo run --release --bin tuner
 - Adjusts phase weights, move ordering, extensions, and LMR parameters
 - Generates `tuned_bot_constants.rs` and `tuned_eval_constants.rs` with optimized values
 
+### Engine Tournament
+
+Play `versions/v1` against another UCI-compatible engine binary in `versions/`:
+
+```bash
+cargo run --release --bin tournament
+```
+
+Set `OPPONENT_VERSION` in `src/tournament.rs` to the opponent's filename. The
+tournament plays two games with colors swapped and reports `v1`'s win/draw/loss
+counts and percentages. Each move uses the configured `MOVE_TIME_MS` limit.
+
 **Tuning Parameters:**
 
 | Parameter | Description | Default |
