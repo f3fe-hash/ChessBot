@@ -31,135 +31,81 @@ const ROOK_SEMI_OPEN_FILE_BONUS: i32 = 30;
 const ROOK_VALUE: i32 = 555;
 
 const BISHOP_END_PST: [i32; 64] = [
-      -47,  -36,    8,   47,  -85,    8,   50,   18,
-       47,   -3,   76,  -34,   -3,  -22,  103,   45,
-      -90,   52,   37,  -43,  -15,   46,   32,   67,
-      -63,  113,   91,  -19,   15,    0,   -5,   38,
-      -41,  -85,   34,   49,  -90,  -80,  -71,   -8,
-      -12,   42,  -30,  -74,  -70,  -43,  -94,  -29,
-      -73,  -37,  -32,  -15,   -8, -112,  -36,   15,
-       19,   11,   89,  -12,  -71,   57,   26,    1,
+    -47, -36, 8, 47, -85, 8, 50, 18, 47, -3, 76, -34, -3, -22, 103, 45, -90, 52, 37, -43, -15, 46,
+    32, 67, -63, 113, 91, -19, 15, 0, -5, 38, -41, -85, 34, 49, -90, -80, -71, -8, -12, 42, -30,
+    -74, -70, -43, -94, -29, -73, -37, -32, -15, -8, -112, -36, 15, 19, 11, 89, -12, -71, 57, 26,
+    1,
 ];
 
 const BISHOP_MIDDLE_PST: [i32; 64] = [
-       30,  -12,  -68, -120,  -17,  -11,  132,  -98,
-       -7,   43,   51,  -85,  -84,   82,   33,  -23,
-       65,   83,   17,   44,  -17,   13,   48,   -5,
-       67,  -36,  -57,  109,   90,   31,  -75,  -23,
-      -33,   39,  123,   -6,   -4,  -48,   87,   54,
-        8,   28,  -30,   41,  -27,   37,   16,  -27,
-      -29,   92,   71,   12,  -25,    3,   12,  136,
-      -49,  -88,  -27,   -3,   19, -141,  -10,    1,
+    30, -12, -68, -120, -17, -11, 132, -98, -7, 43, 51, -85, -84, 82, 33, -23, 65, 83, 17, 44, -17,
+    13, 48, -5, 67, -36, -57, 109, 90, 31, -75, -23, -33, 39, 123, -6, -4, -48, 87, 54, 8, 28, -30,
+    41, -27, 37, 16, -27, -29, 92, 71, 12, -25, 3, 12, 136, -49, -88, -27, -3, 19, -141, -10, 1,
 ];
 
 const KING_END_PST: [i32; 64] = [
-      -75,   35,   53,   46,   14,  -77,  -11,  -71,
-        1,    7,   -4,   59,   73,   38,    3,    5,
-      -37,  -48,   75,  -11,   79,   59,   82,    1,
-       -5,   40,  131,   82,  -18,   44,   83,  114,
-      -29,   75,  -20,    9,   18,  104,   17,   14,
-      -78,  -16,   29,  -34,   -6,  -14,   37,  -25,
-      -67,  -24,   85,  -17,   10,   67,  -85,  -15,
-       -3,  -89,  -19,  -74,   40, -120,  -44, -115,
+    -75, 35, 53, 46, 14, -77, -11, -71, 1, 7, -4, 59, 73, 38, 3, 5, -37, -48, 75, -11, 79, 59, 82,
+    1, -5, 40, 131, 82, -18, 44, 83, 114, -29, 75, -20, 9, 18, 104, 17, 14, -78, -16, 29, -34, -6,
+    -14, 37, -25, -67, -24, 85, -17, 10, 67, -85, -15, -3, -89, -19, -74, 40, -120, -44, -115,
 ];
 
 const KING_MIDDLE_PST: [i32; 64] = [
-      -56,   46,   83,  -47,   -3,  -30,  -50,  -61,
-       77,  -86,  -71,   56, -107,  -20,  -21,   38,
-       38,   68,   21,   27,    8,    0,   42,  -47,
-      -78,  -29,   -5,  -51,   50,   -1,  -36,    5,
-      -15,   21,  -10,  -18,   -2,  -25,  -45, -127,
-      -12,  -91,   52,    2, -112,   12,   43,  -19,
-       -9,   68,   70,  -95,   37,   -7,   31,   47,
-       54,   34,   28,  -58,   43,  -84,  128,  -50,
+    -56, 46, 83, -47, -3, -30, -50, -61, 77, -86, -71, 56, -107, -20, -21, 38, 38, 68, 21, 27, 8,
+    0, 42, -47, -78, -29, -5, -51, 50, -1, -36, 5, -15, 21, -10, -18, -2, -25, -45, -127, -12, -91,
+    52, 2, -112, 12, 43, -19, -9, 68, 70, -95, 37, -7, 31, 47, 54, 34, 28, -58, 43, -84, 128, -50,
 ];
 
 const KNIGHT_END_PST: [i32; 64] = [
-       -1,   -9,  -95,  -23,  -54, -104,  -20, -116,
-      -36, -108,  -22,  -52,  -47,  -66,   40,  -94,
-      -16,   59,   89,  -58,  -26,   20,  -30,  -57,
-       85,  104,  -32,    2,   31,   29, -120,  -61,
-      -91,   23,   45,  -13,   47,    3,   20,   -7,
-       39,   31,   61,   62,   34,   45,    3,  -70,
-     -139,    0,  -59,   71,    0,   35,   67, -146,
-      -13,   25,   35,  -63,  -49,    8,  -43, -123,
+    -1, -9, -95, -23, -54, -104, -20, -116, -36, -108, -22, -52, -47, -66, 40, -94, -16, 59, 89,
+    -58, -26, 20, -30, -57, 85, 104, -32, 2, 31, 29, -120, -61, -91, 23, 45, -13, 47, 3, 20, -7,
+    39, 31, 61, 62, 34, 45, 3, -70, -139, 0, -59, 71, 0, 35, 67, -146, -13, 25, 35, -63, -49, 8,
+    -43, -123,
 ];
 
 const KNIGHT_MIDDLE_PST: [i32; 64] = [
-     -210,  -52,  -99,    0,   55,  -43,   15,  -34,
-      -55,   76,  136,   92,   67,   14,   60,  -37,
-      -44,   98,  -27,   40,   20,  198,   52,   25,
-       30,   60,    6,  104,  -14,   29,  136,   16,
-     -128,   49,  -23,  -10,   78,   13,  -20,   62,
-      -33,  -11,   67,   93,  138,  -48,   15,  -47,
-       40,  -93,   20,  113,  -50,  -25,   32,   17,
-     -151,  -54,  -83,  -26,   10,  -88,   37,   17,
+    -210, -52, -99, 0, 55, -43, 15, -34, -55, 76, 136, 92, 67, 14, 60, -37, -44, 98, -27, 40, 20,
+    198, 52, 25, 30, 60, 6, 104, -14, 29, 136, 16, -128, 49, -23, -10, 78, 13, -20, 62, -33, -11,
+    67, 93, 138, -48, 15, -47, 40, -93, 20, 113, -50, -25, 32, 17, -151, -54, -83, -26, 10, -88,
+    37, 17,
 ];
 
 const PAWN_END_PST: [i32; 64] = [
-       33,   44,   16,   58,  -21,   45,   54,  -15,
-      224,  172,  117,  122,  161,   67,  104,  185,
-       96,  155,  176,   46,   28,   27,  161,    1,
-       48,   97,    5,    2,   61,   13,  -45,  -61,
-       43,  -18,   41,  -12,   57,   -2,   23,   53,
-        0,  -15,  -49,   -6,   84,  -48,  -41,   80,
-       94,   -8,    2,   18,   68,   23,   38,   31,
-       -6,   26,  -15,  -62,  -34,   76,  -36,  -40,
+    33, 44, 16, 58, -21, 45, 54, -15, 224, 172, 117, 122, 161, 67, 104, 185, 96, 155, 176, 46, 28,
+    27, 161, 1, 48, 97, 5, 2, 61, 13, -45, -61, 43, -18, 41, -12, 57, -2, 23, 53, 0, -15, -49, -6,
+    84, -48, -41, 80, 94, -8, 2, 18, 68, 23, 38, 31, -6, 26, -15, -62, -34, 76, -36, -40,
 ];
 
 const PAWN_MIDDLE_PST: [i32; 64] = [
-      -34, -134,   26,  -36,   21,  -46,  -51,   20,
-      131,  150,    6,   78,   38,  180,   66,    3,
-      -65,    6,  101,   35,   92,  -37,    7,  -20,
-      -52,   38,  -18,   27,   10, -142,  -10,   40,
-     -101,  -62,  -47,  -62,   95,  -96,   29,  -55,
-       12,  -54,   39,   93,  -41,   50,   -4,   37,
-      -32,   59,  -98,  -16, -119,  -50,   26,  -61,
-       11,  -14,  -21,  -72,  -34,   10,   78,   24,
+    -34, -134, 26, -36, 21, -46, -51, 20, 131, 150, 6, 78, 38, 180, 66, 3, -65, 6, 101, 35, 92,
+    -37, 7, -20, -52, 38, -18, 27, 10, -142, -10, 40, -101, -62, -47, -62, 95, -96, 29, -55, 12,
+    -54, 39, 93, -41, 50, -4, 37, -32, 59, -98, -16, -119, -50, 26, -61, 11, -14, -21, -72, -34,
+    10, 78, 24,
 ];
 
 const QUEEN_END_PST: [i32; 64] = [
-      -61,   -6,  -63,   26, -103,  -31,   97,   -8,
-      -94,   39,   -2,   38,  131,  -33,    9,  -57,
-       -4,   42,  -17,  -57,   27,   92,   19,    7,
-      -47,   28,   30,   -2,   65,   55,  133,   73,
-     -127,    3,   24,  160,   52,   65,   89,    6,
-      -47, -125,   59,   58,  146,   42,    1,  -83,
-      -30,  -34,  -33,  -88,   70,   -7, -103,   34,
-      -20, -112,  -61,  -37,   25, -115,   30, -168,
+    -61, -6, -63, 26, -103, -31, 97, -8, -94, 39, -2, 38, 131, -33, 9, -57, -4, 42, -17, -57, 27,
+    92, 19, 7, -47, 28, 30, -2, 65, 55, 133, 73, -127, 3, 24, 160, 52, 65, 89, 6, -47, -125, 59,
+    58, 146, 42, 1, -83, -30, -34, -33, -88, 70, -7, -103, 34, -20, -112, -61, -37, 25, -115, 30,
+    -168,
 ];
 
 const QUEEN_MIDDLE_PST: [i32; 64] = [
-       41,    7,   39,   11,   -4,   30,   22,  146,
-      -26,   12,   25,   85,    4,   28,   73,   93,
-      -54,   41,   42,  -44,  148,   30,  -20,  100,
-       49,  -22,  -91,   23,   39,  -40,  -24,  -63,
-      -47,   -3,  -74,   43,   58,  -73,  -28,   -5,
-       17,  -46,  -27,   71,   76,  -29,  -21,  -68,
-      -42,  -13,  -51,   24,   22,  -14,  -46,    2,
-      -65,  -47,  -13,   87,    1,    2,  -73,   35,
+    41, 7, 39, 11, -4, 30, 22, 146, -26, 12, 25, 85, 4, 28, 73, 93, -54, 41, 42, -44, 148, 30, -20,
+    100, 49, -22, -91, 23, 39, -40, -24, -63, -47, -3, -74, 43, 58, -73, -28, -5, 17, -46, -27, 71,
+    76, -29, -21, -68, -42, -13, -51, 24, 22, -14, -46, 2, -65, -47, -13, 87, 1, 2, -73, 35,
 ];
 
 const ROOK_END_PST: [i32; 64] = [
-      -47,   14,  124,   55,  -14,   -2,   11,  -68,
-      -17,   27,   64,   95,  -83,  -15,   87,  -12,
-       67,  -32,  -90,  -58,   14,  -64,  -44,  -70,
-       62,  -86,   50,   59, -100,   43,   68,  -24,
-        6,  -32,  -76,   28,  118,   51,  -43,  -19,
-       33,  -12,  -20,   31,  -27,   33,   31,  118,
-        3,   22,   81,  -39,   73,   45,   77,  -37,
-      -63,   47,    2,  -21,  -63,  -87,  -59,  -11,
+    -47, 14, 124, 55, -14, -2, 11, -68, -17, 27, 64, 95, -83, -15, 87, -12, 67, -32, -90, -58, 14,
+    -64, -44, -70, 62, -86, 50, 59, -100, 43, 68, -24, 6, -32, -76, 28, 118, 51, -43, -19, 33, -12,
+    -20, 31, -27, 33, 31, 118, 3, 22, 81, -39, 73, 45, 77, -37, -63, 47, 2, -21, -63, -87, -59,
+    -11,
 ];
 
 const ROOK_MIDDLE_PST: [i32; 64] = [
-      -80,  115,  -29,  -33,   25,   75,   11,   12,
-       19,  134,  103,   49,   15,   70,   31,   97,
-       46,   26,   -1,   34,   25,   17,  -20,  -51,
-       -9,   -1,   35,   87,   46,  105,   63,  -62,
-       32,   24,  -17,  -39,   -8,  -54,   12,   31,
-      -67,   32,  -99,  -31,  -11,  -22,  -55,  -23,
-      -14,  -41,  -65,   56,    1,    6,   -5, -102,
-        2,   21,   75,   84,    7,   26,  -58,   18,
+    -80, 115, -29, -33, 25, 75, 11, 12, 19, 134, 103, 49, 15, 70, 31, 97, 46, 26, -1, 34, 25, 17,
+    -20, -51, -9, -1, 35, 87, 46, 105, 63, -62, 32, 24, -17, -39, -8, -54, 12, 31, -67, 32, -99,
+    -31, -11, -22, -55, -23, -14, -41, -65, 56, 1, 6, -5, -102, 2, 21, 75, 84, 7, 26, -58, 18,
 ];
 
 pub const MIN_EVAL: i32 = i32::MIN;
@@ -256,7 +202,7 @@ pub fn with_eval_params<R>(params: EvalParams, f: impl FnOnce() -> R) -> R {
     f()
 }
 
-fn active_eval_params() -> EvalParams {
+pub(super) fn active_eval_params() -> EvalParams {
     ACTIVE_EVAL_PARAMS.with(|slot| slot.get().unwrap_or_default())
 }
 
@@ -385,19 +331,33 @@ pub(crate) fn is_en_passant_capture(board: Board, chess_move: chess::ChessMove) 
         && destination.get_rank().to_index() as i8 - source.get_rank().to_index() as i8 == direction
 }
 
-pub fn get_endgame_phase(board: Board) -> i32 {
-    let params = active_eval_params();
-    (params.phase_weights[0] * board.pieces(Piece::Knight).popcnt() as i32
+#[inline(always)]
+pub fn get_endgame_phase_with_params(board: Board, params: &EvalParams) -> i32 {
+    let max_phase = params.max_phase.max(1);
+    let material_phase = (params.phase_weights[0] * board.pieces(Piece::Knight).popcnt() as i32
         + params.phase_weights[1] * board.pieces(Piece::Bishop).popcnt() as i32
         + params.phase_weights[2] * board.pieces(Piece::Rook).popcnt() as i32
         + params.phase_weights[3] * board.pieces(Piece::Queen).popcnt() as i32)
-        .min(params.max_phase)
+        .clamp(0, max_phase);
+    max_phase - material_phase
+}
+
+#[inline(always)]
+pub fn get_endgame_phase(board: Board) -> i32 {
+    let params = active_eval_params();
+    let max_phase = params.max_phase.max(1);
+    let material_phase = (params.phase_weights[0] * board.pieces(Piece::Knight).popcnt() as i32
+        + params.phase_weights[1] * board.pieces(Piece::Bishop).popcnt() as i32
+        + params.phase_weights[2] * board.pieces(Piece::Rook).popcnt() as i32
+        + params.phase_weights[3] * board.pieces(Piece::Queen).popcnt() as i32)
+        .clamp(0, max_phase);
+    max_phase - material_phase
 }
 
 pub fn evaluate(board: Board) -> i32 {
     let params = active_eval_params();
     // Scores are always from White's point of view.
-    let phase = get_endgame_phase(board);
+    let phase = get_endgame_phase_with_params(board, &params);
 
     let mut eval = 0i32;
     let mut pawn_files = [[0u8; 8]; 2];
@@ -406,64 +366,81 @@ pub fn evaluate(board: Board) -> i32 {
     let mut rook_files = [[0u8; 8]; 2];
     let mut material_by_side = [0i32; 2];
 
+    // Keep malformed tuner candidates from dividing by zero. Clamp the
+    // phase into the valid interpolation interval as well.
+    let max_phase = params.max_phase.max(1);
+    let endgame_phase = phase.clamp(0, max_phase);
+    let middlegame_phase = max_phase - endgame_phase;
+
     // Iterate occupied squares only, avoiding lookups for empty squares.
-    for sq in *board.combined() {
-        let i = sq.to_index();
-        let piece = board.piece_on(sq).expect("occupied square has a piece");
-        let color = board.color_on(sq).expect("occupied square has a color");
-        let side = if color == Color::White { 0 } else { 1 };
-        let sign = if side == 0 { 1 } else { -1 };
-        let pst_idx = get_pst_index(i as u8, color);
+    for piece in [
+        Piece::Pawn,
+        Piece::Knight,
+        Piece::Bishop,
+        Piece::Rook,
+        Piece::Queen,
+        Piece::King,
+    ] {
+        for color in [Color::White, Color::Black] {
+            let mut pieces = board.pieces(piece) & board.color_combined(color);
 
-        let (material, midgame_pst, endgame_pst) = match piece {
-            Piece::Pawn => {
-                let file = (i % 8) as usize;
-                let rank = (i / 8) as usize;
-                pawn_files[side][file] += 1;
-                pawn_ranks[side][file] |= 1 << rank;
-                (
-                    params.piece_values[0],
-                    params.pst[0][0][pst_idx],
-                    params.pst[0][1][pst_idx],
-                )
-            }
-            Piece::Knight => (
-                params.piece_values[1],
-                params.pst[1][0][pst_idx],
-                params.pst[1][1][pst_idx],
-            ),
-            Piece::Bishop => {
-                bishop_count[side] += 1;
-                (
-                    params.piece_values[2],
-                    params.pst[2][0][pst_idx],
-                    params.pst[2][1][pst_idx],
-                )
-            }
-            Piece::Rook => {
-                rook_files[side][(i % 8) as usize] += 1;
-                (
-                    params.piece_values[3],
-                    params.pst[3][0][pst_idx],
-                    params.pst[3][1][pst_idx],
-                )
-            }
-            Piece::Queen => (
-                params.piece_values[4],
-                params.pst[4][0][pst_idx],
-                params.pst[4][1][pst_idx],
-            ),
-            Piece::King => (0, params.pst[5][0][pst_idx], params.pst[5][1][pst_idx]),
-        };
+            while pieces.popcnt() > 0 {
+                let sq = pieces.to_square();
+                pieces ^= chess::BitBoard::from_square(sq);
 
-        // Keep malformed tuner candidates from dividing by zero. Clamp the
-        // phase into the valid interpolation interval as well.
-        let max_phase = params.max_phase.max(1);
-        let phase = phase.clamp(0, max_phase);
-        let endgame_phase = max_phase - phase;
-        let pst = (midgame_pst * phase + endgame_pst * endgame_phase) / max_phase;
-        material_by_side[side] += material;
-        eval += sign * (material * params.piece_value_multiplier + pst * params.pst_multiplier);
+                let i = sq.to_index();
+                let side = if color == Color::White { 0 } else { 1 };
+                let sign = if side == 0 { 1 } else { -1 };
+                let pst_idx = get_pst_index(i as u8, color);
+
+                let (material, midgame_pst, endgame_pst) = match piece {
+                    Piece::Pawn => {
+                        let file = (i % 8) as usize;
+                        let rank = (i / 8) as usize;
+                        pawn_files[side][file] += 1;
+                        pawn_ranks[side][file] |= 1 << rank;
+                        (
+                            params.piece_values[0],
+                            params.pst[0][0][pst_idx],
+                            params.pst[0][1][pst_idx],
+                        )
+                    }
+                    Piece::Knight => (
+                        params.piece_values[1],
+                        params.pst[1][0][pst_idx],
+                        params.pst[1][1][pst_idx],
+                    ),
+                    Piece::Bishop => {
+                        bishop_count[side] += 1;
+                        (
+                            params.piece_values[2],
+                            params.pst[2][0][pst_idx],
+                            params.pst[2][1][pst_idx],
+                        )
+                    }
+                    Piece::Rook => {
+                        rook_files[side][(i % 8) as usize] += 1;
+                        (
+                            params.piece_values[3],
+                            params.pst[3][0][pst_idx],
+                            params.pst[3][1][pst_idx],
+                        )
+                    }
+                    Piece::Queen => (
+                        params.piece_values[4],
+                        params.pst[4][0][pst_idx],
+                        params.pst[4][1][pst_idx],
+                    ),
+                    Piece::King => (0, params.pst[5][0][pst_idx], params.pst[5][1][pst_idx]),
+                };
+
+                let pst =
+                    (midgame_pst * middlegame_phase + endgame_pst * endgame_phase) / max_phase;
+                material_by_side[side] += material;
+                eval +=
+                    sign * (material * params.piece_value_multiplier + pst * params.pst_multiplier);
+            }
+        }
     }
 
     // Bishop pair.
@@ -482,51 +459,63 @@ pub fn evaluate(board: Board) -> i32 {
         let sign = if side == 0 { 1 } else { -1 };
         let enemy = 1 - side;
 
+        // Precompute enemy pawn masks for each file and its adjacent files.
+        // This avoids rebuilding the same three-file mask for every pawn file.
+        let mut enemy_adjacent_files = [0u8; 8];
+
+        for file in 0..8 {
+            let mut mask = pawn_ranks[enemy][file];
+
+            if file > 0 {
+                mask |= pawn_ranks[enemy][file - 1];
+            }
+
+            if file < 7 {
+                mask |= pawn_ranks[enemy][file + 1];
+            }
+
+            enemy_adjacent_files[file] = mask;
+        }
+
         for file in 0..8 {
             let count = pawn_files[side][file];
-
-            // Penalize every pawn beyond the first on a file.
-            if count > 1 {
-                eval -= sign * params.doubled_pawn_penalty * (count as i32 - 1);
-            }
 
             if count == 0 {
                 continue;
             }
 
-            // Isolated pawns have no friendly pawn on either adjacent file.
+            // Doubled pawns.
+            if count > 1 {
+                eval -= sign * params.doubled_pawn_penalty * (count as i32 - 1);
+            }
+
+            // Isolated pawns.
             let has_left = file > 0 && pawn_files[side][file - 1] != 0;
             let has_right = file < 7 && pawn_files[side][file + 1] != 0;
+
             if !has_left && !has_right {
                 eval -= sign * params.isolated_pawn_penalty * count as i32;
             }
 
-            // Passed pawn: no opposing pawn on its file or adjacent files
-            // can stop or capture it.
-            let mut adjacent_enemy_pawns = 0u8;
-            let start = file.saturating_sub(1);
-            let end = (file + 1).min(7);
-            for enemy_file in start..=end {
-                adjacent_enemy_pawns |= pawn_ranks[enemy][enemy_file];
-            }
-
+            // Passed pawns.
+            let enemy_ranks = enemy_adjacent_files[file];
             let mut ranks = pawn_ranks[side][file];
+
             while ranks != 0 {
                 let rank = ranks.trailing_zeros() as usize;
                 ranks &= ranks - 1;
 
                 let is_passed = if side == 0 {
-                    // A White pawn is blocked by enemy pawns on higher ranks.
-                    rank == 7 || adjacent_enemy_pawns >> (rank + 1) == 0
+                    // White pawns are blocked by enemy pawns on higher ranks.
+                    rank == 7 || (enemy_ranks >> (rank + 1)) == 0
                 } else {
-                    // A Black pawn is blocked by enemy pawns on lower ranks.
-                    rank == 0 || (adjacent_enemy_pawns & ((1u16 << rank) as u8 - 1)) == 0
+                    // Black pawns are blocked by enemy pawns on lower ranks.
+                    rank == 0 || (enemy_ranks & ((1u8 << rank) - 1)) == 0
                 };
 
                 if is_passed {
                     let advance = if side == 0 { rank } else { 7 - rank };
-                    let bonus = params.passed_pawn_bonuses[advance];
-                    eval += sign * bonus;
+                    eval += sign * params.passed_pawn_bonuses[advance];
                 }
             }
         }
@@ -575,8 +564,8 @@ fn quiescence_search_until(
     let board_color = board.side_to_move();
     let in_check = board.checkers().popcnt() > 0;
 
-    // Generate legal moves once. Board::status() also generates moves, so
-    // calling it here and then constructing MoveGen again did duplicate work.
+    // Generate legal moves once. This also lets us detect checkmate
+    // and stalemate before applying stand-pat evaluation.
     let mut legal_moves = chess::MoveGen::new_legal(&board);
     let first_move = legal_moves.next();
 
@@ -588,11 +577,14 @@ fn quiescence_search_until(
                 MATE_EVAL_WHITE - ply as i32
             };
         }
-        return 0; // Stalemate.
+
+        return 0;
     }
 
     let mut best_eval;
+
     if in_check {
+        // Stand-pat is not allowed while in check.
         best_eval = if board_color == Color::White {
             MIN_EVAL
         } else {
@@ -601,34 +593,95 @@ fn quiescence_search_until(
     } else {
         best_eval = evaluate(board);
 
+        // Stand-pat alpha-beta pruning.
         match board_color {
             Color::White => {
                 if best_eval >= beta {
                     return best_eval;
                 }
+
                 alpha = alpha.max(best_eval);
             }
+
             Color::Black => {
                 if best_eval <= alpha {
                     return best_eval;
                 }
+
                 beta = beta.min(best_eval);
             }
         }
     }
 
-    for legal_move in first_move.into_iter().chain(legal_moves) {
-        let is_capture = board.piece_on(legal_move.get_dest()).is_some()
-            || is_en_passant_capture(board, legal_move);
-        let is_promotion = legal_move.get_promotion().is_some();
+    let params = active_eval_params();
 
-        if !in_check && !is_capture && !is_promotion {
+    // Collect captures and promotions, or every legal move when in check.
+    // MVV-LVA ordering searches valuable captures first.
+    let mut moves: Vec<(i32, chess::ChessMove)> = Vec::with_capacity(32);
+
+    for chess_move in first_move.into_iter().chain(legal_moves) {
+        let destination = chess_move.get_dest();
+
+        let victim = board.piece_on(destination).or_else(|| {
+            if is_en_passant_capture(board, chess_move) {
+                Some(Piece::Pawn)
+            } else {
+                None
+            }
+        });
+
+        let promotion = chess_move.get_promotion();
+
+        if !in_check && victim.is_none() && promotion.is_none() {
             continue;
         }
 
+        // Piece values for MVV-LVA ordering.
+        let victim_value = match victim {
+            Some(Piece::Pawn) => params.piece_values[0],
+            Some(Piece::Knight) => params.piece_values[1],
+            Some(Piece::Bishop) => params.piece_values[2],
+            Some(Piece::Rook) => params.piece_values[3],
+            Some(Piece::Queen) => params.piece_values[4],
+            Some(Piece::King) => params.king_mvvlva_value,
+            None => 0,
+        };
+
+        let attacker_value = match board.piece_on(chess_move.get_source()) {
+            Some(Piece::Pawn) => params.piece_values[0],
+            Some(Piece::Knight) => params.piece_values[1],
+            Some(Piece::Bishop) => params.piece_values[2],
+            Some(Piece::Rook) => params.piece_values[3],
+            Some(Piece::Queen) => params.piece_values[4],
+            Some(Piece::King) => params.king_mvvlva_value,
+            None => 0,
+        };
+
+        // Prefer high-value victims and low-value attackers.
+        let mut ordering_score = victim_value * 16 - attacker_value;
+
+        // Give promotions additional priority.
+        if let Some(promoted_piece) = promotion {
+            ordering_score += match promoted_piece {
+                Piece::Knight => params.piece_values[1],
+                Piece::Bishop => params.piece_values[2],
+                Piece::Rook => params.piece_values[3],
+                Piece::Queen => params.piece_values[4],
+                _ => 0,
+            };
+        }
+
+        moves.push((ordering_score, chess_move));
+    }
+
+    // Highest MVV-LVA scores first.
+    moves.sort_unstable_by_key(|&(score, _)| std::cmp::Reverse(score));
+
+    for (_, chess_move) in moves {
         let mut child_board = Board::default();
-        board.make_move(legal_move, &mut child_board);
-        let eval = quiescence_search_until(
+        board.make_move(chess_move, &mut child_board);
+
+        let child_eval = quiescence_search_until(
             child_board,
             alpha,
             beta,
@@ -638,16 +691,13 @@ fn quiescence_search_until(
 
         match board_color {
             Color::White => {
-                if eval > best_eval {
-                    best_eval = eval;
-                }
-                alpha = alpha.max(eval);
+                best_eval = best_eval.max(child_eval);
+                alpha = alpha.max(child_eval);
             }
+
             Color::Black => {
-                if eval < best_eval {
-                    best_eval = eval;
-                }
-                beta = beta.min(eval);
+                best_eval = best_eval.min(child_eval);
+                beta = beta.min(child_eval);
             }
         }
 
@@ -680,6 +730,14 @@ mod tests {
     #[test]
     fn starting_position_evaluation_is_balanced() {
         assert_eq!(evaluate(Board::default()), 0);
+    }
+
+    #[test]
+    fn endgame_phase_increases_as_material_is_removed() {
+        let king_and_queen: Board = "4k3/8/8/8/8/8/8/4K2Q w - - 0 1".parse().unwrap();
+
+        assert_eq!(get_endgame_phase(Board::default()), 0);
+        assert!(get_endgame_phase(king_and_queen) > 16);
     }
 
     #[test]

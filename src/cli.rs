@@ -178,7 +178,11 @@ fn render_board(board: &Board) -> String {
 
     output.push_str("\n    a   b   c   d   e   f   g   h\n");
 
-    let turn: &str = if board.side_to_move() == Color::White {"White"} else {"Black"};
+    let turn: &str = if board.side_to_move() == Color::White {
+        "White"
+    } else {
+        "Black"
+    };
     output.push_str(&format!("It is {}'s turn.", turn));
     output
 }
