@@ -17,8 +17,8 @@ name = "tuner"
 path = "src/tuner.rs"
 
 [[bin]]
-name = "testing"
-path = "src/testing.rs"
+name = "perft"
+path = "src/perft.rs"
 
 [[bin]]
 name = "tournament"
