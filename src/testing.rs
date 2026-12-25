@@ -9,11 +9,7 @@ use std::time::Instant;
 const SAMPLES: usize = 7;
 const WARMUP: usize = 256;
 
-fn benchmark(
-    name: &str,
-    iterations: usize,
-    mut operation: impl FnMut() -> i32,
-) {
+fn benchmark(name: &str, iterations: usize, mut operation: impl FnMut() -> i32) {
     // Warm up CPU caches and branch predictors.
     for _ in 0..WARMUP {
         black_box(operation());
@@ -30,8 +26,7 @@ fn benchmark(
 
         let elapsed = start.elapsed();
 
-        let ns_per_operation =
-            elapsed.as_nanos() as f64 / iterations as f64;
+        let ns_per_operation = elapsed.as_nanos() as f64 / iterations as f64;
 
         timings.push(ns_per_operation);
     }
@@ -50,38 +45,27 @@ fn benchmark(
 
 fn main() {
     let positions = [
-        (
-            "Starting position",
-            Board::default(),
-        ),
+        ("Starting position", Board::default()),
         (
             "Middlegame",
-            "r1bq1rk1/ppp2ppp/2np1n2/2b1p3/2B1P3/2NP1N2/PPP2PPP/R1BQ1RK1 w - - 0 1"
+            "r1bq1rk1/ppp2ppp/2np1n2/B1b1pB1N/2R1P3/2NP2Q1/PPP2PPP/4R1K1 b - - 0 1"
                 .parse()
                 .unwrap(),
         ),
         (
             "Tactical position",
-            "3rk3/8/8/8/3Q4/8/8/4K3 b - - 0 1"
-                .parse()
-                .unwrap(),
+            "3rk3/8/8/8/3Q4/8/8/4K3 b - - 0 1".parse().unwrap(),
         ),
         (
             "King in check",
-            "4k3/8/8/8/8/8/4r3/4K3 w - - 0 1"
-                .parse()
-                .unwrap(),
+            "4k3/8/8/8/8/8/4r3/4K3 w - - 0 1".parse().unwrap(),
         ),
     ];
 
     println!("=== Standard Evaluation ===");
 
     for (name, board) in positions {
-        benchmark(
-            name,
-            100_000,
-            || evaluate(black_box(board)),
-        );
+        benchmark(name, 100_000, || evaluate(black_box(board)));
     }
 
     println!("\n=== Quiescence Search ===");
@@ -100,10 +84,8 @@ fn main() {
 
         println!("\n{} ({} qnodes):", name, nodes);
 
-        benchmark(
-            "Quiescence search",
-            1_000,
-            || quiescence_search(black_box(board)),
-        );
+        benchmark("Quiescence search", 1_000, || {
+            quiescence_search(black_box(board))
+        });
     }
 }

@@ -104,12 +104,13 @@ impl Default for BotParams {
 }
 
 thread_local! {
-    static ACTIVE_BOT_PARAMS: std::cell::Cell<Option<BotParams>> = const { std::cell::Cell::new(None) };
-    static ACTIVE_EVAL_PARAMS: std::cell::Cell<Option<eval::EvalParams>> = const { std::cell::Cell::new(None) };
+    static ACTIVE_BOT_PARAMS: std::cell::Cell<BotParams> =
+        std::cell::Cell::new(BotParams::default());
 }
 
+#[inline(always)]
 fn active_bot_params() -> BotParams {
-    ACTIVE_BOT_PARAMS.with(|slot| slot.get().unwrap_or_default())
+    ACTIVE_BOT_PARAMS.with(|slot| slot.get())
 }
 
 /// Both parameter groups are scoped to the current thread and restored even
@@ -130,23 +131,26 @@ impl Default for EngineParams {
     }
 }
 
-pub fn with_engine_params<R>(params: &EngineParams, f: impl FnOnce() -> R) -> R {
-    struct Restore {
-        search: Option<BotParams>,
-        eval: Option<eval::EvalParams>,
-    }
+pub fn with_engine_params<R>(
+    params: &EngineParams,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Restore(BotParams);
+
     impl Drop for Restore {
         fn drop(&mut self) {
-            ACTIVE_BOT_PARAMS.with(|slot| slot.set(self.search));
-            ACTIVE_EVAL_PARAMS.with(|slot| slot.set(self.eval));
+            ACTIVE_BOT_PARAMS.with(|slot| {
+                slot.set(self.0);
+            });
         }
     }
-    let previous_search = ACTIVE_BOT_PARAMS.with(|slot| slot.replace(Some(params.search)));
-    let previous_eval = ACTIVE_EVAL_PARAMS.with(|slot| slot.replace(Some(params.eval)));
-    let _restore = Restore {
-        search: previous_search,
-        eval: previous_eval,
-    };
+
+    let previous = ACTIVE_BOT_PARAMS.with(|slot| {
+        slot.replace(params.search)
+    });
+
+    let _restore = Restore(previous);
+
     eval::with_eval_params(params.eval, f)
 }
 
