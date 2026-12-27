@@ -12,6 +12,8 @@ use opening_book::opening_book;
 use std::cmp::Reverse;
 use std::time::{Duration, Instant};
 
+use crate::bot::eval::EvaluationFrame;
+
 fn score_to_tt(score: i32, ply: u16) -> i32 {
     if score >= MATE_SCORE_THRESHOLD {
         score + ply as i32
@@ -702,6 +704,7 @@ impl ChessBot {
             &mut nodes_searched,
             &mut history,
             &mut repetitions_found,
+            &mut EvaluationFrame::root(self.board),
         )
         .expect("an unlimited search cannot time out")
     }
@@ -739,6 +742,7 @@ impl ChessBot {
             nodes_searched,
             &mut history,
             repetitions_found,
+            &mut EvaluationFrame::root(self.board),
         )
     }
 
@@ -754,6 +758,7 @@ impl ChessBot {
         nodes_searched: &mut u64,
         history: &mut Vec<u64>,
         repetitions_found: &mut u64,
+        frame: &EvaluationFrame
     ) -> Option<i32> {
         *nodes_searched += 1;
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
@@ -800,8 +805,8 @@ impl ChessBot {
         }
 
         if depth == 0 {
-            return Some(eval::quiescence_search_until_with_window(
-                self.board,
+            return Some(eval::quiescence_search_with_frame(
+                frame,
                 alpha,
                 beta,
                 ply,
@@ -864,6 +869,8 @@ impl ChessBot {
             let mut child_board = Board::default();
             original.make_move(legal_move, &mut child_board);
 
+            let new_frame = frame.child(child_board);
+
             // Calculate extension and depth once per move
             let extension = self
                 .depth_extension(legal_move, child_board, params)
@@ -904,6 +911,7 @@ impl ChessBot {
                 nodes_searched,
                 history,
                 repetitions_found,
+                &new_frame
             );
 
             if reduction > 0 {
@@ -936,6 +944,7 @@ impl ChessBot {
                         nodes_searched,
                         history,
                         repetitions_found,
+                        &new_frame,
                     );
                 } else {
                     eval = Some(reduced_eval);

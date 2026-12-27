@@ -220,7 +220,7 @@ impl Default for EvalParams {
 
 /// Default quantized network emitted by the self-play trainer. The path is
 /// relative to the engine's current working directory.
-pub const NNUE_PATH: &str = "nnue.bin";
+pub const NNUE_PATH: &str = "nnue-best.bin";
 
 /// Immutable weights are loaded only once across all engine threads.
 static DEFAULT_NNUE_MODEL: OnceLock<nnue::NNuE> = OnceLock::new();
@@ -405,7 +405,9 @@ fn clamp_nnue(score: i32) -> i32 {
 /// NNUE. Scores are White-relative centipawns, regardless of the side to move.
 /// Missing or invalid default weights are an error, not a classical fallback.
 pub fn evaluate(board: Board) -> i32 {
-    clamp_nnue(with_active_nnue(|model| model.evaluate(&board)))
+    let mut nnue_score: i32 = with_active_nnue(|model| model.evaluate(&board));
+
+    clamp_nnue(nnue_score)
 }
 
 /// A lazy, stack-local accumulator frame in the search tree.

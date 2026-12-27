@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::str::FromStr;
 
-const BASE_VERSION: &str = "v1.4";
+const BASE_VERSION: &str = "v1.6";
 const OPPONENT_VERSION: &str = "v1.3";
 const GAMES: usize = 20;
 const MOVE_TIME_MS: u32 = 100;
