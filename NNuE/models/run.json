@@ -1,0 +1,49 @@
+{
+  "config": {
+    "epochs": 30,
+    "batch_size": 128,
+    "shuffle_block": 65536,
+    "seed": 2026,
+    "lr": 0.001,
+    "min_lr": 5e-05,
+    "warmup_epochs": 1.0,
+    "feature_lr_mult": 0.5,
+    "dense_lr_mult": 0.5,
+    "weight_decay": 1e-05,
+    "loss": "huber",
+    "huber_delta": 200.0,
+    "grad_clip": 1.0,
+    "overfit": 0,
+    "dataset_id": "16ac4d59cb844be8a5e5186dc41113fd"
+  },
+  "dataset": {
+    "format": "CBNNUE05-features-stm-v1",
+    "id": "16ac4d59cb844be8a5e5186dc41113fd",
+    "feature_count": 11616,
+    "max_active": 37,
+    "record_bytes": 150,
+    "counts": {
+      "train": 1000000,
+      "validation": 25000,
+      "test": 25000
+    },
+    "source": "lichess_db_eval.jsonl",
+    "seed": 2026,
+    "min_depth": 16,
+    "max_cp": 2000,
+    "extremes": "clip",
+    "include_check": false,
+    "score_perspective": "white",
+    "sample_rate": 1.0,
+    "scan_limit": 0,
+    "stats": {
+      "scanned": 1460209,
+      "mate": 238464,
+      "in_check": 71926,
+      "extreme_clipped": 10212,
+      "below_depth": 27861,
+      "invalid": 8005,
+      "duplicate": 2827
+    }
+  }
+}
