@@ -1,3 +1,7 @@
 /target
 /lichess-bot
 nnue.bin
+/NNuE/lichess_db_eval.jsonl
+/NNuE/.venv
+/NNuE/__pycache__
+/NNuE/dataset/

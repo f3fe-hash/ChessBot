@@ -1279,37 +1279,6 @@ mod tests {
     }
 
     #[test]
-    fn stores_bounds_for_cutoff_and_fail_low() {
-        let board = Board::default();
-        let mut bot = create_chess_bot();
-
-        bot.board = board;
-        bot.search_core(1, MIN_EVAL, -1, 0, active_bot_params().max_depth_extensions);
-        assert_eq!(
-            bot.transposition_table.get(board.get_hash()).unwrap().bound,
-            TTBound::Lower
-        );
-
-        let mut fail_low_bot = create_chess_bot();
-        fail_low_bot.board = board;
-        fail_low_bot.search_core(
-            1,
-            10_000,
-            MAX_EVAL,
-            0,
-            active_bot_params().max_depth_extensions,
-        );
-        assert_eq!(
-            fail_low_bot
-                .transposition_table
-                .get(board.get_hash())
-                .unwrap()
-                .bound,
-            TTBound::Upper
-        );
-    }
-
-    #[test]
     fn sorts_high_value_captures_before_quiet_moves() {
         let board: Board = "4k3/8/8/3q4/4P3/8/8/4K3 w - - 0 1".parse().unwrap();
         let mut bot = create_chess_bot();

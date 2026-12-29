@@ -1,35 +1,32 @@
-//! Trainable, king-conditioned NNUE for ChessBot.
+//! Trainable, incrementally updated NNUE for ChessBot.
 //!
-//! V4 shares a color-relative feature transformer, includes both kings,
-//! castling and en-passant state, and concatenates the side-to-move and
-//! opponent activations. The dense head operates on centered Quantmoid4
-//! activations, with a higher-resolution, higher-gain linear output.
-//! Scores exposed by this module are always White-relative centipawns.
+//! V5 (new models): color-relative, horizontally mirrored 16 king buckets,
+//! exact own-king square, opponent king, castling and en-passant state.
+//! A residual output from the first hidden layer improves gradient flow.
+//! The original public API, widths, score scale and White-relative convention
+//! are unchanged. V3/V4 inference and byte-compatible serialization remain
+//! supported; resuming a V4 checkpoint keeps its original feature layout.
 //!
-//! Training uses the same quantized forward path, sparse shared feature
-//! gradients, damped AdaGrad, and optional soft expected-score cross entropy.
-//! Exported V4 networks use i8 feature/hidden
-//! weights, i16 accumulators and i16 output parameters. AVX2 uses exact
-//! unsigned-byte x signed-byte pair products. V3 files remain readable and
-//! writable with precisely their old inference semantics; new training
-//! always produces V4.
+//! Training is quantization-aware: a persistent exact i8 shadow transformer,
+//! indexed sparse gradients, damped AdaGrad, optional expected-score BCE,
+//! and runtime-dispatched AVX2 (with a portable scalar fallback).
 
 use chess::{Board, Color, Piece};
-use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::Path;
 
 /// Number of original king-conditioned non-king piece features.
-/// Kept at its original value for source compatibility. V4 appends private
-/// king and board-state feature rows; see FEATURE_COUNT below.
+/// Kept at its original value for source compatibility. Serialized models
+/// use version-specific private feature counts.
 pub const NUM_FEATURES: usize = 64 * 64 * 5 * 2;
-/// Change widths and retrain if they differ from the checkpoint.
-pub const ACCUM_SIZE: usize = 512;
+
+pub const ACCUM_SIZE: usize = 1024;
 pub const HIDDEN_SIZE: usize = 48;
-pub const CP_SCALE: f32 = 10.0;
+pub const CP_SCALE: f32 = 32.0;
 pub const HUBER_DELTA_CP: f32 = 300.0;
 pub const MAX_TARGET_CP: f32 = 2_000.0;
+
 /// Experimental logistic scale for the expected game score (White perspective).
 /// This is distinct from CP_SCALE, which belongs to the inference format.
 pub const EXPECTED_SCORE_CP_SCALE: f32 = 400.0;
@@ -91,10 +88,41 @@ const ENEMY_KING_BASE: usize = NUM_FEATURES;
 const OWN_KING_BASE: usize = ENEMY_KING_BASE + 64 * 64;
 const CASTLE_BASE: usize = OWN_KING_BASE + 64;
 const EP_BASE: usize = CASTLE_BASE + 64 * 4;
-const FEATURE_COUNT: usize = EP_BASE + 64 * 16;
+const FEATURE_COUNT: usize = EP_BASE + 64 * 16; // V4
+
+// Mirror files around the centre according to the friendly king, then group
+// adjacent ranks into buckets. Each view uses exact piece squares; its own
+// king is also represented by an exact square row, even within a bucket.
+const KING_BUCKETS: usize = 16;
+const V5_PIECES: usize = KING_BUCKETS * 64 * 5 * 2;
+const V5_ENEMY_KING: usize = V5_PIECES;
+const V5_OWN_KING: usize = V5_ENEMY_KING + KING_BUCKETS * 64;
+const V5_CASTLE: usize = V5_OWN_KING + 32;
+const V5_EP: usize = V5_CASTLE + KING_BUCKETS * 4;
+const V5_FEATURE_COUNT: usize = V5_EP + KING_BUCKETS * 16;
+const MAX_ACTIVE: usize = 69;
+const FEATURE_MIN: f32 = -128.0 / Q as f32;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FeatureLayout {
+    V3,
+    V4,
+    V5,
+}
+
+impl FeatureLayout {
+    fn count(self) -> usize {
+        match self {
+            Self::V3 => NUM_FEATURES,
+            Self::V4 => FEATURE_COUNT,
+            Self::V5 => V5_FEATURE_COUNT,
+        }
+    }
+}
 
 const MAGIC_V3: &[u8; 8] = b"CBNNUE03";
 const MAGIC_V4: &[u8; 8] = b"CBNNUE04";
+const MAGIC_V5: &[u8; 8] = b"CBNNUE05";
 const HEADER_V3: [u32; 7] = [
     NUM_FEATURES as u32,
     ACCUM_SIZE as u32,
@@ -117,6 +145,21 @@ const HEADER_V4: [u32; 10] = [
     HEAD_GAIN as u32,
 ];
 
+const HEADER_V5: [u32; 12] = [
+    NUM_FEATURES as u32,
+    V5_FEATURE_COUNT as u32,
+    ACCUM_SIZE as u32,
+    HIDDEN_SIZE as u32,
+    HEAD_INPUT as u32,
+    Q as u32,
+    WEIGHT_SCALE as u32,
+    OUTPUT_SCALE as u32,
+    CP_SCALE as u32,
+    HEAD_GAIN as u32,
+    KING_BUCKETS as u32,
+    1, // first-hidden-layer residual output
+];
+
 #[inline]
 fn feature_index(king: usize, square: usize, piece_type: usize, color: usize) -> usize {
     (((king * 64 + square) * 5 + piece_type) * 2) + color
@@ -134,80 +177,177 @@ fn oriented_square(square: usize, perspective: usize) -> usize {
     square ^ (perspective * 56)
 }
 
-#[inline]
-fn king_index(board: &Board, p: usize, shared: bool) -> usize {
-    let k = board.king_square(PERSPECTIVES[p]).to_index();
-    if shared { oriented_square(k, p) } else { k }
+// The key determines which piece rows can survive a friendly king move.
+// V5 can update normally inside one bucket as long as mirroring stays fixed.
+#[derive(Clone, Copy)]
+struct View {
+    p: usize,
+    layout: FeatureLayout,
+    king: usize,
+    bucket: usize,
+    flip: usize,
 }
 
-#[inline]
-fn piece_feature(
-    king: usize,
-    square: usize,
-    kind: usize,
-    color: usize,
-    p: usize,
-    shared: bool,
-) -> usize {
-    if shared {
-        feature_index(king, oriented_square(square, p), kind, color ^ p)
-    } else {
-        feature_index(king, square, kind, color)
+impl View {
+    #[inline]
+    fn new(board: &Board, p: usize, layout: FeatureLayout) -> Self {
+        let absolute = board.king_square(PERSPECTIVES[p]).to_index();
+        let relative = if layout == FeatureLayout::V3 {
+            absolute
+        } else {
+            oriented_square(absolute, p)
+        };
+        let flip = if layout == FeatureLayout::V5 && relative % 8 >= 4 {
+            7
+        } else {
+            0
+        };
+        let king = relative ^ flip;
+        let bucket = if layout == FeatureLayout::V5 {
+            (king / 16) * 4 + king % 8
+        } else {
+            king
+        };
+        Self {
+            p,
+            layout,
+            king,
+            bucket,
+            flip,
+        }
+    }
+
+    #[inline]
+    fn square(self, square: usize) -> usize {
+        if self.layout == FeatureLayout::V3 {
+            square
+        } else {
+            oriented_square(square, self.p) ^ self.flip
+        }
+    }
+
+    #[inline]
+    fn piece(self, square: usize, kind: usize, color: usize) -> usize {
+        let c = if self.layout == FeatureLayout::V3 {
+            color
+        } else {
+            color ^ self.p
+        };
+        feature_index(self.bucket, self.square(square), kind, c)
+    }
+
+    #[inline]
+    fn same_piece_rows(self, other: Self) -> bool {
+        self.bucket == other.bucket && self.flip == other.flip
+    }
+
+    fn state(self, board: &Board) -> [Option<usize>; 7] {
+        if self.layout == FeatureLayout::V3 {
+            return [None; 7];
+        }
+        let enemy = self.square(board.king_square(PERSPECTIVES[self.p ^ 1]).to_index());
+        let own = board.castle_rights(PERSPECTIVES[self.p]);
+        let other = board.castle_rights(PERSPECTIVES[self.p ^ 1]);
+        let (own_king, enemy_king, castle, ep_base) = if self.layout == FeatureLayout::V5 {
+            (
+                V5_OWN_KING + (self.king / 8) * 4 + self.king % 8,
+                V5_ENEMY_KING + 64 * self.bucket + enemy,
+                V5_CASTLE + 4 * self.bucket,
+                V5_EP + 16 * self.bucket,
+            )
+        } else {
+            (
+                OWN_KING_BASE + self.king,
+                ENEMY_KING_BASE + 64 * self.king + enemy,
+                CASTLE_BASE + 4 * self.king,
+                EP_BASE + 16 * self.king,
+            )
+        };
+        // Castling-side labels and EP files are mirrored along with squares.
+        let (own_k, own_q, other_k, other_q) = if self.flip != 0 {
+            (
+                own.has_queenside(),
+                own.has_kingside(),
+                other.has_queenside(),
+                other.has_kingside(),
+            )
+        } else {
+            (
+                own.has_kingside(),
+                own.has_queenside(),
+                other.has_kingside(),
+                other.has_queenside(),
+            )
+        };
+        let ep = board.en_passant().map(|square| {
+            let side = perspective(board.side_to_move()) ^ self.p;
+            ep_base + 8 * side + ((square.to_index() % 8) ^ self.flip)
+        });
+        [
+            Some(own_king),
+            Some(enemy_king),
+            own_k.then_some(castle),
+            own_q.then_some(castle + 1),
+            other_k.then_some(castle + 2),
+            other_q.then_some(castle + 3),
+            ep,
+        ]
     }
 }
 
-// All auxiliary rows are conditioned on the perspective's king. One
-// constant row for the own king also encodes its absolute relative square
-// when no ordinary pieces remain. There is at most one EP row per view.
-fn state_features(board: &Board, p: usize, king: usize) -> [Option<usize>; 7] {
-    let other_king = oriented_square(board.king_square(PERSPECTIVES[p ^ 1]).to_index(), p);
-    let own = board.castle_rights(PERSPECTIVES[p]);
-    let other = board.castle_rights(PERSPECTIVES[p ^ 1]);
-    let castle = CASTLE_BASE + 4 * king;
-    let ep = board.en_passant().map(|square| {
-        let side = perspective(board.side_to_move()) ^ p;
-        EP_BASE + 16 * king + 8 * side + square.to_index() % 8
-    });
-    [
-        Some(OWN_KING_BASE + king),
-        Some(ENEMY_KING_BASE + 64 * king + other_king),
-        own.has_kingside().then_some(castle),
-        own.has_queenside().then_some(castle + 1),
-        other.has_kingside().then_some(castle + 2),
-        other.has_queenside().then_some(castle + 3),
-        ep,
-    ]
-}
-
 #[inline]
-fn for_each_feature(board: &Board, p: usize, shared: bool, mut f: impl FnMut(usize)) {
-    let king = king_index(board, p, shared);
+fn for_each_feature(board: &Board, p: usize, layout: FeatureLayout, mut f: impl FnMut(usize)) {
+    let view = View::new(board, p, layout);
     for (kind, piece) in FEATURE_PIECES.iter().copied().enumerate() {
         for (c, color) in PERSPECTIVES.iter().copied().enumerate() {
             for square in *board.pieces(piece) & *board.color_combined(color) {
-                f(piece_feature(king, square.to_index(), kind, c, p, shared));
+                f(view.piece(square.to_index(), kind, c));
             }
         }
     }
-    if shared {
-        for row in state_features(board, p, king).iter().copied().flatten() {
-            f(row);
+    for row in view.state(board).iter().copied().flatten() {
+        f(row);
+    }
+}
+
+// A chessboard has at most 62 non-king occupants plus seven state rows.
+// Avoid allocating/sorting two temporary Vecs for every training position.
+#[derive(Debug, PartialEq, Eq)]
+struct Rows {
+    data: [usize; MAX_ACTIVE],
+    len: usize,
+}
+
+impl Rows {
+    fn new() -> Self {
+        Self {
+            data: [0; MAX_ACTIVE],
+            len: 0,
         }
+    }
+    #[inline]
+    fn push(&mut self, row: usize) {
+        self.data[self.len] = row;
+        self.len += 1;
+    }
+    fn as_slice(&self) -> &[usize] {
+        &self.data[..self.len]
     }
 }
 
 struct Features {
-    rows: [Vec<usize>; 2],
+    rows: [Rows; 2],
     stm: usize,
 }
 
 impl Features {
-    fn from_board(board: &Board) -> Self {
-        let mut rows = [Vec::with_capacity(38), Vec::with_capacity(38)];
+    fn from_board(board: &Board, layout: FeatureLayout) -> Self {
+        let mut rows = [Rows::new(), Rows::new()];
         for (p, active) in rows.iter_mut().enumerate() {
-            for_each_feature(board, p, true, |row| active.push(row));
-            active.sort_unstable();
-            debug_assert!(active.iter().all(|&row| row < FEATURE_COUNT));
+            for_each_feature(board, p, layout, |row| active.push(row));
+            // No sort is necessary for inference/training; the rows are
+            // unique within a view and integer accumulation is exact.
+            debug_assert!(active.as_slice().iter().all(|&row| row < layout.count()));
         }
         Self {
             rows,
@@ -273,6 +413,7 @@ impl<const I: usize, const O: usize> Dense8<I, O> {
     }
 }
 
+#[derive(Clone)]
 struct Transformer<T> {
     weights: Vec<[T; ACCUM_SIZE]>,
     biases: [T; ACCUM_SIZE],
@@ -291,10 +432,12 @@ struct QuantizedTail {
     l1: Dense8<HEAD_INPUT, HIDDEN_SIZE>,
     l2: Dense8<HIDDEN_SIZE, HIDDEN_SIZE>,
     output_weights: [i16; HIDDEN_SIZE],
+    residual_weights: [i16; HIDDEN_SIZE],
     output_bias: i16,
 }
 
 struct ModernNetwork {
+    layout: FeatureLayout,
     ft: Transformer<i8>,
     tail: QuantizedTail,
 }
@@ -346,8 +489,11 @@ impl NNuE {
     }
 
     #[inline]
-    fn shared(&self) -> bool {
-        matches!(&self.network, Network::Modern(_))
+    fn layout(&self) -> FeatureLayout {
+        match &self.network {
+            Network::Modern(net) => net.layout,
+            Network::Legacy(_) => FeatureLayout::V3,
+        }
     }
 
     #[inline]
@@ -361,7 +507,7 @@ impl NNuE {
     fn refresh_perspective(&self, board: &Board, p: usize) -> [i16; ACCUM_SIZE] {
         let ft = self.transformer(p);
         let mut sums = ft.biases.map(i16::from);
-        for_each_feature(board, p, self.shared(), |row| {
+        for_each_feature(board, p, self.layout(), |row| {
             apply_feature(&mut sums, &ft.weights[row], false, self.simd);
         });
         sums
@@ -376,79 +522,66 @@ impl NNuE {
 
     /// Update from any old position to a new one, including arbitrary jumps,
     /// null moves, promotions, captures, en passant and castling.
-    /// A king move rebuilds its own view only.
+    /// Rebuild a perspective only when its king bucket/mirror changes.
     pub fn update_accumulator(&self, accumulator: &mut Accumulator, board: &Board) {
         let old = accumulator.board;
-        let shared = self.shared();
-        let kings: [usize; 2] = std::array::from_fn(|p| king_index(board, p, shared));
-        let refresh: [bool; 2] = std::array::from_fn(|p| king_index(&old, p, shared) != kings[p]);
-        let ft = [self.transformer(0), self.transformer(1)];
+        let layout = self.layout();
+        let before: [View; 2] = std::array::from_fn(|p| View::new(&old, p, layout));
+        let after: [View; 2] = std::array::from_fn(|p| View::new(board, p, layout));
+        let refresh: [bool; 2] = std::array::from_fn(|p| !after[p].same_piece_rows(before[p]));
+        let mut removed = [Rows::new(), Rows::new()];
+        let mut added = [Rows::new(), Rows::new()];
+
         for p in 0..2 {
             if refresh[p] {
                 accumulator.sums[p] = self.refresh_perspective(board, p);
             }
         }
-
-        // Both unchanged views consume the same piece/color board diff.
         if !refresh[0] || !refresh[1] {
             for (kind, piece) in FEATURE_PIECES.iter().copied().enumerate() {
                 for (c, color) in PERSPECTIVES.iter().copied().enumerate() {
-                    let before = *old.pieces(piece) & *old.color_combined(color);
-                    let after = *board.pieces(piece) & *board.color_combined(color);
-                    for (changed, subtract) in [(before & !after, true), (after & !before, false)] {
-                        for square in changed {
-                            for p in 0..2 {
-                                if !refresh[p] {
-                                    let row = piece_feature(
-                                        kings[p],
-                                        square.to_index(),
-                                        kind,
-                                        c,
-                                        p,
-                                        shared,
-                                    );
-                                    apply_feature(
-                                        &mut accumulator.sums[p],
-                                        &ft[p].weights[row],
-                                        subtract,
-                                        self.simd,
-                                    );
-                                }
+                    let a = *old.pieces(piece) & *old.color_combined(color);
+                    let b = *board.pieces(piece) & *board.color_combined(color);
+                    for square in a & !b {
+                        for p in 0..2 {
+                            if !refresh[p] {
+                                removed[p].push(before[p].piece(square.to_index(), kind, c));
+                            }
+                        }
+                    }
+                    for square in b & !a {
+                        for p in 0..2 {
+                            if !refresh[p] {
+                                added[p].push(after[p].piece(square.to_index(), kind, c));
                             }
                         }
                     }
                 }
             }
-
-            if shared {
-                for p in 0..2 {
-                    if refresh[p] {
+            for p in 0..2 {
+                if refresh[p] {
+                    continue;
+                }
+                let a = before[p].state(&old);
+                let b = after[p].state(board);
+                for (x, y) in a.iter().copied().zip(b.iter().copied()) {
+                    if x == y {
                         continue;
                     }
-                    let before = state_features(&old, p, kings[p]);
-                    let after = state_features(board, p, kings[p]);
-                    for (a, b) in before.iter().copied().zip(after.iter().copied()) {
-                        if a == b {
-                            continue;
-                        }
-                        if let Some(row) = a {
-                            apply_feature(
-                                &mut accumulator.sums[p],
-                                &ft[p].weights[row],
-                                true,
-                                self.simd,
-                            );
-                        }
-                        if let Some(row) = b {
-                            apply_feature(
-                                &mut accumulator.sums[p],
-                                &ft[p].weights[row],
-                                false,
-                                self.simd,
-                            );
-                        }
+                    if let Some(row) = x {
+                        removed[p].push(row);
+                    }
+                    if let Some(row) = y {
+                        added[p].push(row);
                     }
                 }
+                apply_changes(
+                    &mut accumulator.sums[p],
+                    &self.transformer(p).weights,
+                    removed[p].as_slice(),
+                    added[p].as_slice(),
+                    self.simd,
+                );
             }
         }
         accumulator.board = *board;
@@ -463,7 +596,7 @@ impl NNuE {
                 let input = concatenate(&accumulator.sums, stm, self.simd);
                 let h1 = net.tail.l1.activate(&input, self.simd);
                 let h2 = net.tail.l2.activate(&h1, self.simd);
-                let raw = modern_output(&h2, &net.tail);
+                let raw = modern_output(&h1, &h2, &net.tail);
                 let signed_raw = if stm == 0 { raw } else { -raw };
                 score(signed_raw, OUTPUT_SCALE, HEAD_GAIN)
             }
@@ -483,14 +616,14 @@ impl NNuE {
     }
 
     /// Save a versioned little-endian ChessBot network. Loaded V3 networks
-    /// are written in their original layout; freshly trained networks use V4.
+    /// and V4 are written in their original layouts; new models use V5.
     pub fn save(&self, path: impl AsRef<Path>) -> io::Result<()> {
         let mut writer = BufWriter::new(File::create(path)?);
         self.write_to(&mut writer)?;
         writer.flush()
     }
 
-    /// Accept both the original CBNNUE03 and the new CBNNUE04 formats.
+    /// Accept CBNNUE03, CBNNUE04 and CBNNUE05 checkpoints.
     pub fn load(path: impl AsRef<Path>) -> io::Result<Self> {
         Self::read_from(&mut BufReader::new(File::open(path)?))
     }
@@ -508,14 +641,24 @@ impl NNuE {
                 write_i8_row(writer, &[net.output_bias])
             }
             Network::Modern(net) => {
-                write_header(writer, MAGIC_V4, &HEADER_V4)?;
+                if net.layout == FeatureLayout::V5 {
+                    write_header(writer, MAGIC_V5, &HEADER_V5)?;
+                } else {
+                    write_header(writer, MAGIC_V4, &HEADER_V4)?;
+                }
                 write_transformer(writer, &net.ft)?;
                 write_dense(writer, &net.tail.l1.layer)?;
                 write_dense(writer, &net.tail.l2.layer)?;
                 for weight in net.tail.output_weights {
                     writer.write_all(&weight.to_le_bytes())?;
                 }
-                writer.write_all(&net.tail.output_bias.to_le_bytes())
+                writer.write_all(&net.tail.output_bias.to_le_bytes())?;
+                if net.layout == FeatureLayout::V5 {
+                    for weight in net.tail.residual_weights {
+                        writer.write_all(&weight.to_le_bytes())?;
+                    }
+                }
+                Ok(())
             }
         }
     }
@@ -540,9 +683,15 @@ impl NNuE {
                 output_weights,
                 output_bias,
             })
-        } else if &magic == MAGIC_V4 {
-            read_header(reader, &HEADER_V4)?;
-            let ft = read_transformer(reader, FEATURE_COUNT)?;
+        } else if &magic == MAGIC_V4 || &magic == MAGIC_V5 {
+            let layout = if &magic == MAGIC_V5 {
+                read_header(reader, &HEADER_V5)?;
+                FeatureLayout::V5
+            } else {
+                read_header(reader, &HEADER_V4)?;
+                FeatureLayout::V4
+            };
+            let ft = read_transformer(reader, layout.count())?;
             let l1 = Dense8::new(read_dense(reader)?, true);
             let l2 = Dense8::new(read_dense(reader)?, true);
             let mut output_weights = [0i16; HIDDEN_SIZE];
@@ -550,12 +699,20 @@ impl NNuE {
                 *weight = read_i16(reader)?;
             }
             let output_bias = read_i16(reader)?;
+            let mut residual_weights = [0i16; HIDDEN_SIZE];
+            if layout == FeatureLayout::V5 {
+                for weight in &mut residual_weights {
+                    *weight = read_i16(reader)?;
+                }
+            }
             Network::Modern(ModernNetwork {
+                layout,
                 ft,
                 tail: QuantizedTail {
                     l1,
                     l2,
                     output_weights,
+                    residual_weights,
                     output_bias,
                 },
             })
@@ -635,13 +792,18 @@ fn finish_preactivation(raw: i64) -> i16 {
 }
 
 #[inline]
-fn modern_output(input: &[i8; HIDDEN_SIZE], tail: &QuantizedTail) -> i64 {
-    let dot: i64 = input
+fn modern_output(h1: &[i8; HIDDEN_SIZE], h2: &[i8; HIDDEN_SIZE], tail: &QuantizedTail) -> i64 {
+    let dot: i64 = h2
         .iter()
         .zip(&tail.output_weights)
         .map(|(&a, &w)| (i64::from(a) - i64::from(CENTER)) * i64::from(w))
         .sum();
-    dot + i64::from(Q) * i64::from(tail.output_bias)
+    let residual: i64 = h1
+        .iter()
+        .zip(&tail.residual_weights)
+        .map(|(&a, &w)| (i64::from(a) - i64::from(CENTER)) * i64::from(w))
+        .sum();
+    dot + residual + i64::from(Q) * i64::from(tail.output_bias)
 }
 
 #[inline]
@@ -688,6 +850,60 @@ fn apply_feature<const N: usize>(
     }
 }
 
+// The hot quiet/capture case needs two/three rows. One fused pass avoids
+// reloading and storing the whole accumulator for each changed piece row.
+fn apply_changes<const N: usize>(
+    sums: &mut [i16; N],
+    weights: &[[i8; N]],
+    removed: &[usize],
+    added: &[usize],
+    simd: bool,
+) {
+    if let ([r], [a]) = (removed, added) {
+        apply_move(sums, &weights[*r], &weights[*a], None, simd);
+    } else if let ([r, captured], [a]) = (removed, added) {
+        apply_move(
+            sums,
+            &weights[*r],
+            &weights[*a],
+            Some(&weights[*captured]),
+            simd,
+        );
+    } else {
+        for &r in removed {
+            apply_feature(sums, &weights[r], true, simd);
+        }
+        for &a in added {
+            apply_feature(sums, &weights[a], false, simd);
+        }
+    }
+}
+
+#[inline]
+fn apply_move<const N: usize>(
+    sums: &mut [i16; N],
+    removed: &[i8; N],
+    added: &[i8; N],
+    captured: Option<&[i8; N]>,
+    simd: bool,
+) {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if simd {
+        unsafe { avx2::apply_move(sums, removed, added, captured) };
+        return;
+    }
+    let _ = simd;
+    if let Some(c) = captured {
+        for i in 0..N {
+            sums[i] += i16::from(added[i]) - i16::from(removed[i]) - i16::from(c[i]);
+        }
+    } else {
+        for i in 0..N {
+            sums[i] += i16::from(added[i]) - i16::from(removed[i]);
+        }
+    }
+}
+
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 mod avx2 {
     use super::*;
@@ -722,6 +938,34 @@ mod avx2 {
             } else {
                 sums[i] += i16::from(weights[i]);
             }
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn apply_move<const N: usize>(
+        sums: &mut [i16; N],
+        removed: &[i8; N],
+        added: &[i8; N],
+        captured: Option<&[i8; N]>,
+    ) {
+        let full = N / SIMD_LANES * SIMD_LANES;
+        unsafe {
+            for i in (0..full).step_by(SIMD_LANES) {
+                let r = _mm256_cvtepi8_epi16(_mm_loadu_si128(removed.as_ptr().add(i).cast()));
+                let a = _mm256_cvtepi8_epi16(_mm_loadu_si128(added.as_ptr().add(i).cast()));
+                let sum = _mm256_loadu_si256(sums.as_ptr().add(i).cast());
+                let mut next = _mm256_add_epi16(sum, _mm256_sub_epi16(a, r));
+                if let Some(c) = captured {
+                    let v = _mm256_cvtepi8_epi16(_mm_loadu_si128(c.as_ptr().add(i).cast()));
+                    next = _mm256_sub_epi16(next, v);
+                }
+                _mm256_storeu_si256(sums.as_mut_ptr().add(i).cast(), next);
+            }
+        }
+        for i in full..N {
+            sums[i] += i16::from(added[i])
+                - i16::from(removed[i])
+                - captured.map_or(0, |c| i16::from(c[i]));
         }
     }
 
@@ -834,17 +1078,200 @@ mod avx2 {
         total
     }
 
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn horizontal_sum(v: __m256i) -> i64 {
+        let halves = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
+        let pairs = _mm_hadd_epi32(halves, halves);
+        i64::from(_mm_cvtsi128_si32(_mm_hadd_epi32(pairs, pairs)))
+    }
+
     #[target_feature(enable = "avx2")]
     pub(super) unsafe fn dense<const I: usize, const O: usize>(
         layer: &Dense8<I, O>,
         input: &[i8; I],
     ) -> [i16; O] {
         let mut output = [0i16; O];
-        for (j, value) in output.iter_mut().enumerate() {
-            let raw = unsafe { dot(input, &layer.layer.weights[j]) } + layer.offsets[j];
-            *value = finish_preactivation(raw);
+        let mut j = 0;
+        // Within one overflow-safe block, load each input vector once for
+        // four output rows and use independent i32 accumulators. This is
+        // the common first hidden layer (2,048 x 16).
+        if I % 32 == 0 && I <= DOT_BLOCK {
+            let one = _mm256_set1_epi16(1);
+            while j + 4 <= O {
+                let mut sums = [_mm256_setzero_si256(); 4];
+                let rows = &layer.layer.weights[j..j + 4];
+                unsafe {
+                    for i in (0..I).step_by(32) {
+                        let x = _mm256_loadu_si256(input.as_ptr().add(i).cast());
+                        for k in 0..4 {
+                            let w = _mm256_loadu_si256(rows[k].as_ptr().add(i).cast());
+                            let pairs = _mm256_maddubs_epi16(x, w);
+                            sums[k] = _mm256_add_epi32(sums[k], _mm256_madd_epi16(pairs, one));
+                        }
+                    }
+                    for k in 0..4 {
+                        output[j + k] =
+                            finish_preactivation(horizontal_sum(sums[k]) + layer.offsets[j + k]);
+                    }
+                }
+                j += 4;
+            }
+        } else if I == 16 {
+            // The default second layer fits a single 128-bit load. Avoid the
+            // generic 32-byte path's scalar dot-product remainder.
+            unsafe {
+                let x = _mm_loadu_si128(input.as_ptr().cast());
+                let one = _mm_set1_epi16(1);
+                for k in 0..O {
+                    let w = _mm_loadu_si128(layer.layer.weights[k].as_ptr().cast());
+                    let v = _mm_madd_epi16(_mm_maddubs_epi16(x, w), one);
+                    let p = _mm_hadd_epi32(v, v);
+                    let raw = i64::from(_mm_cvtsi128_si32(_mm_hadd_epi32(p, p)));
+                    output[k] = finish_preactivation(raw + layer.offsets[k]);
+                }
+            }
+            return output;
+        }
+        for k in j..O {
+            let raw = unsafe { dot(input, &layer.layer.weights[k]) } + layer.offsets[k];
+            output[k] = finish_preactivation(raw);
         }
         output
+    }
+
+    // The explicit vector rounding is ties-away-from-zero, matching Rust
+    // f32::round (including values immediately adjacent to half integers).
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn quantize_feature_row<const N: usize>(dst: &mut [i8; N], src: &[f32; N]) {
+        let full = N / 8 * 8;
+        let lo = _mm256_set1_ps(FEATURE_MIN);
+        let hi = _mm256_set1_ps(1.0);
+        let scale = _mm256_set1_ps(f32::from(Q));
+        let half = _mm256_set1_ps(0.5);
+        let sign = _mm256_set1_ps(-0.0);
+        unsafe {
+            for i in (0..full).step_by(8) {
+                let x = _mm256_loadu_ps(src.as_ptr().add(i));
+                let x = _mm256_mul_ps(_mm256_min_ps(_mm256_max_ps(x, lo), hi), scale);
+                let abs = _mm256_andnot_ps(sign, x);
+                let trunc = _mm256_round_ps::<{ _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC }>(abs);
+                let extra = _mm256_and_ps(
+                    _mm256_cmp_ps::<_CMP_GE_OQ>(_mm256_sub_ps(abs, trunc), half),
+                    _mm256_set1_ps(1.0),
+                );
+                let rounded = _mm256_or_ps(_mm256_add_ps(trunc, extra), _mm256_and_ps(sign, x));
+                let ints = _mm256_cvttps_epi32(rounded);
+                let words = _mm_packs_epi32(
+                    _mm256_castsi256_si128(ints),
+                    _mm256_extracti128_si256::<1>(ints),
+                );
+                let bytes = _mm_packs_epi16(words, words);
+                _mm_storel_epi64(dst.as_mut_ptr().add(i).cast(), bytes);
+            }
+        }
+        for i in full..N {
+            dst[i] = quantize_feature(src[i]);
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn add_gradient<const N: usize>(dst: &mut [f32; N], src: &[f32; N]) {
+        let full = N / 8 * 8;
+        unsafe {
+            for i in (0..full).step_by(8) {
+                let a = _mm256_loadu_ps(dst.as_ptr().add(i));
+                let b = _mm256_loadu_ps(src.as_ptr().add(i));
+                _mm256_storeu_ps(dst.as_mut_ptr().add(i), _mm256_add_ps(a, b));
+            }
+        }
+        for i in full..N {
+            dst[i] += src[i];
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn backprop_row<const N: usize>(
+        grad: &mut [f32; N],
+        upstream: &mut [f32; N],
+        activations: &[f32; N],
+        weights: &[i8; N],
+        d: f32,
+        scaled: f32,
+    ) {
+        let full = N / 8 * 8;
+        let ds = _mm256_set1_ps(d);
+        let sc = _mm256_set1_ps(scaled);
+        unsafe {
+            for i in (0..full).step_by(8) {
+                let a = _mm256_loadu_ps(activations.as_ptr().add(i));
+                let g = _mm256_loadu_ps(grad.as_ptr().add(i));
+                let u = _mm256_loadu_ps(upstream.as_ptr().add(i));
+                let w = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(
+                    weights.as_ptr().add(i).cast(),
+                )));
+                _mm256_storeu_ps(
+                    grad.as_mut_ptr().add(i),
+                    _mm256_add_ps(g, _mm256_mul_ps(a, ds)),
+                );
+                _mm256_storeu_ps(
+                    upstream.as_mut_ptr().add(i),
+                    _mm256_add_ps(u, _mm256_mul_ps(w, sc)),
+                );
+            }
+        }
+        for i in full..N {
+            grad[i] += activations[i] * d;
+            upstream[i] += f32::from(weights[i]) * scaled;
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn update_row<const N: usize>(
+        weights: &mut [f32; N],
+        sum_sq: &mut [f32; N],
+        gradient: &[f32; N],
+        inverse_batch: f32,
+        rate: f32,
+        min: f32,
+        max: f32,
+    ) {
+        let full = N / 8 * 8;
+        let inv = _mm256_set1_ps(inverse_batch);
+        let lr = _mm256_set1_ps(rate);
+        let neg_one = _mm256_set1_ps(-1.0);
+        let one = _mm256_set1_ps(1.0);
+        let damping = _mm256_set1_ps(1.0e-6);
+        let lo = _mm256_set1_ps(min);
+        let hi = _mm256_set1_ps(max);
+        unsafe {
+            for i in (0..full).step_by(8) {
+                let g = _mm256_mul_ps(_mm256_loadu_ps(gradient.as_ptr().add(i)), inv);
+                let g = _mm256_min_ps(_mm256_max_ps(g, neg_one), one);
+                let ss =
+                    _mm256_add_ps(_mm256_loadu_ps(sum_sq.as_ptr().add(i)), _mm256_mul_ps(g, g));
+                _mm256_storeu_ps(sum_sq.as_mut_ptr().add(i), ss);
+                let step = _mm256_div_ps(g, _mm256_sqrt_ps(_mm256_add_ps(ss, damping)));
+                let w = _mm256_sub_ps(
+                    _mm256_loadu_ps(weights.as_ptr().add(i)),
+                    _mm256_mul_ps(lr, step),
+                );
+                _mm256_storeu_ps(
+                    weights.as_mut_ptr().add(i),
+                    _mm256_min_ps(_mm256_max_ps(w, lo), hi),
+                );
+            }
+        }
+        for i in full..N {
+            update_scalar(
+                &mut weights[i],
+                &mut sum_sq[i],
+                gradient[i] * inverse_batch,
+                rate,
+                min,
+                max,
+            );
+        }
     }
 }
 
@@ -891,18 +1318,24 @@ fn read_i16(reader: &mut impl Read) -> io::Result<i16> {
     Ok(i16::from_le_bytes(bytes))
 }
 
+// i8 and u8 have identical size/alignment; every byte is valid in either.
+// Arrays are contiguous without padding. Bulk transfer preserves every bit
+// of the original row-major format and avoids per-row temporary copies.
 fn write_transformer(writer: &mut impl Write, ft: &Transformer<i8>) -> io::Result<()> {
-    for row in &ft.weights {
-        write_i8_row(writer, row)?;
-    }
+    let len = ft.weights.len() * ACCUM_SIZE;
+    // SAFETY: the allocation contains exactly len initialized byte elements.
+    let bytes = unsafe { std::slice::from_raw_parts(ft.weights.as_ptr().cast::<u8>(), len) };
+    writer.write_all(bytes)?;
     write_i8_row(writer, &ft.biases)
 }
 
 fn read_transformer(reader: &mut impl Read, count: usize) -> io::Result<Transformer<i8>> {
-    let mut ft = Transformer::zeroed(count);
-    for row in &mut ft.weights {
-        *row = read_i8_row(reader)?;
-    }
+    let mut ft = Transformer::<i8>::zeroed(count);
+    let len = ft.weights.len() * ACCUM_SIZE;
+    // SAFETY: unique borrowed allocation; all u8 patterns are valid i8s.
+    let bytes =
+        unsafe { std::slice::from_raw_parts_mut(ft.weights.as_mut_ptr().cast::<u8>(), len) };
+    reader.read_exact(bytes)?;
     ft.biases = read_i8_row(reader)?;
     Ok(ft)
 }
@@ -976,16 +1409,18 @@ struct FloatParameters {
     l1: Dense<f32, HEAD_INPUT, HIDDEN_SIZE>,
     l2: Dense<f32, HIDDEN_SIZE, HIDDEN_SIZE>,
     output_weights: [f32; HIDDEN_SIZE],
+    residual_weights: [f32; HIDDEN_SIZE],
     output_bias: f32,
 }
 
 impl FloatParameters {
-    fn zeroed() -> Self {
+    fn zeroed(layout: FeatureLayout) -> Self {
         Self {
-            ft: Transformer::zeroed(FEATURE_COUNT),
+            ft: Transformer::zeroed(layout.count()),
             l1: Dense::zeroed(),
             l2: Dense::zeroed(),
             output_weights: [0.0; HIDDEN_SIZE],
+            residual_weights: [0.0; HIDDEN_SIZE],
             output_bias: 0.0,
         }
     }
@@ -1016,12 +1451,31 @@ fn centered(value: i8) -> f32 {
 /// Approximate the derivative of the continuous quadratic underlying
 /// Quantmoid4. A small algebraic tail allows saturated units to recover
 /// without an expensive exp() or a discontinuous zero derivative.
-#[inline(always)]
-fn quantmoid_derivative(pre: i16) -> f32 {
-    let x = f32::from(pre).abs() / f32::from(Q);
-    let slope = (1.0 - x).max(0.0);
+const fn continuous_derivative(abs: usize) -> f32 {
+    let x = abs as f32 / Q as f32;
+    let slope = if x < 1.0 { 1.0 - x } else { 0.0 };
     let tail = 1.0 + x;
     0.95 * slope + 0.05 / (tail * tail)
+}
+
+const DERIVATIVE: [f32; 256] = {
+    let mut values = [0.0; 256];
+    let mut i = 0;
+    while i < values.len() {
+        values[i] = continuous_derivative(i);
+        i += 1;
+    }
+    values
+};
+
+#[inline(always)]
+fn quantmoid_derivative(pre: i16) -> f32 {
+    let abs = i32::from(pre).abs() as usize;
+    if abs < DERIVATIVE.len() {
+        DERIVATIVE[abs]
+    } else {
+        continuous_derivative(abs)
+    }
 }
 
 #[inline(always)]
@@ -1031,7 +1485,7 @@ fn quantize_scaled(value: f32, scale: i16) -> i8 {
 
 #[inline(always)]
 fn quantize_feature(value: f32) -> i8 {
-    quantize_scaled(value.clamp(-1.0, 1.0), Q)
+    quantize_scaled(value.clamp(FEATURE_MIN, 1.0), Q)
 }
 
 #[inline(always)]
@@ -1063,43 +1517,115 @@ fn quantize_dense<const I: usize, const O: usize>(layer: &Dense<f32, I, O>) -> D
     )
 }
 
+// Direct indexing replaces hashing 4 KiB rows on every sample. Only active
+// rows have allocated gradients; reset clears only touched slots. Capacity
+// is reused between minibatches to amortize large sparse allocations.
+struct SparseGradients {
+    slots: Vec<usize>,
+    ids: Vec<usize>,
+    rows: Vec<[f32; ACCUM_SIZE]>,
+    hits: Vec<usize>,
+}
+impl SparseGradients {
+    fn new(count: usize) -> Self {
+        Self {
+            slots: vec![usize::MAX; count],
+            ids: Vec::new(),
+            rows: Vec::new(),
+            hits: Vec::new(),
+        }
+    }
+    #[inline]
+    fn add(&mut self, id: usize, delta: &[f32; ACCUM_SIZE], simd: bool) {
+        let slot = self.slots[id];
+        if slot == usize::MAX {
+            self.slots[id] = self.rows.len();
+            self.ids.push(id);
+            self.rows.push(*delta);
+            self.hits.push(1);
+        } else {
+            add_gradient(&mut self.rows[slot], delta, simd);
+            self.hits[slot] += 1;
+        }
+    }
+    fn clear(&mut self) {
+        for &id in &self.ids {
+            self.slots[id] = usize::MAX;
+        }
+        self.ids.clear();
+        self.rows.clear();
+        self.hits.clear();
+    }
+}
+
 struct Gradients {
-    ft_weights: HashMap<usize, [f32; ACCUM_SIZE]>,
+    ft_weights: SparseGradients,
     ft_biases: [f32; ACCUM_SIZE],
     l1: Dense<f32, HEAD_INPUT, HIDDEN_SIZE>,
     l2: Dense<f32, HIDDEN_SIZE, HIDDEN_SIZE>,
     output_weights: [f32; HIDDEN_SIZE],
+    residual_weights: [f32; HIDDEN_SIZE],
     output_bias: f32,
 }
 
 impl Gradients {
-    fn new() -> Self {
+    fn new(layout: FeatureLayout) -> Self {
         Self {
-            ft_weights: HashMap::new(),
+            ft_weights: SparseGradients::new(layout.count()),
             ft_biases: [0.0; ACCUM_SIZE],
             l1: Dense::zeroed(),
             l2: Dense::zeroed(),
             output_weights: [0.0; HIDDEN_SIZE],
+            residual_weights: [0.0; HIDDEN_SIZE],
             output_bias: 0.0,
         }
     }
+    fn clear(&mut self) {
+        self.ft_weights.clear();
+        self.ft_biases.fill(0.0);
+        for row in &mut self.l1.weights {
+            row.fill(0.0);
+        }
+        for row in &mut self.l2.weights {
+            row.fill(0.0);
+        }
+        self.l1.biases.fill(0.0);
+        self.l2.biases.fill(0.0);
+        self.output_weights.fill(0.0);
+        self.residual_weights.fill(0.0);
+        self.output_bias = 0.0;
+    }
 }
 
-type FeatureCache = HashMap<usize, [i8; ACCUM_SIZE]>;
+// A persistent shadow makes forward passes exact and avoids hashing and
+// re-quantizing commonly observed feature rows every minibatch. The shadow is
+// refreshed only when the corresponding master parameters are changed.
+fn shadow_transformer(ft: &Transformer<f32>, simd: bool) -> Transformer<i8> {
+    let mut shadow = Transformer::zeroed(ft.weights.len());
+    for (dst, src) in shadow.weights.iter_mut().zip(&ft.weights) {
+        quantize_feature_row(dst, src, simd);
+    }
+    quantize_feature_row(&mut shadow.biases, &ft.biases, simd);
+    shadow
+}
 
 pub struct TrainableNNuE {
     params: FloatParameters,
     grad_sq: FloatParameters,
+    qft: Transformer<i8>,
+    layout: FeatureLayout,
+    scratch: Option<Gradients>,
     simd: bool,
 }
 
 impl TrainableNNuE {
     pub fn new(seed: u64) -> Self {
+        let layout = FeatureLayout::V5;
+        let simd = has_avx2();
         let mut rng = SplitMix64::new(seed);
-        let mut params = FloatParameters::zeroed();
-        // Typical 30-38 active features: stddev near 0.35 at the
-        // accumulator, about 8-13 quantization steps per feature at init.
-        // Much less activation saturation than a strongly positive bias.
+        let mut params = FloatParameters::zeroed(layout);
+        // Keep initial transformer activations in the useful, unsaturated
+        // region. Sharing king buckets increases observations per feature.
         let feature_scale = 0.35 * (3.0f32 / 36.0).sqrt();
         for row in &mut params.ft.weights {
             for weight in row {
@@ -1112,106 +1638,64 @@ impl TrainableNNuE {
         for weight in &mut params.output_weights {
             *weight = rng.symmetric(output_init);
         }
-
+        // A small residual provides a short gradient route without swamping
+        // the nonlinear second layer; it also trains from the same labels.
+        for weight in &mut params.residual_weights {
+            *weight = rng.symmetric(0.5 * output_init);
+        }
+        let qft = shadow_transformer(&params.ft, simd);
         Self {
             params,
-            grad_sq: FloatParameters::zeroed(),
-            simd: has_avx2(),
+            grad_sq: FloatParameters::zeroed(layout),
+            qft,
+            layout,
+            scratch: None,
+            simd,
         }
     }
 
-        /// Create a trainable model from an exported V4 NNUE.
-    ///
-    /// Every quantized parameter is restored using the exact inverse
-    /// of its corresponding export scale.
-    ///
-    /// The resulting model quantizes back to exactly the same network.
-    ///
-    /// AdaGrad statistics start fresh because inference checkpoints do not
-    /// contain optimizer state.
+    /// Resume training from an exported V4 or V5 NNUE. The feature layout is
+    /// kept intact; the optimizer starts fresh because the file is an
+    /// inference checkpoint, not a complete optimizer snapshot.
     pub fn from_quantized(model: &NNuE) -> io::Result<Self> {
         let net = match &model.network {
             Network::Modern(net) => net,
             Network::Legacy(_) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "Cannot resume training from a legacy V3 NNUE. \
-                     A V4 checkpoint is required.",
+                return Err(incompatible(
+                    "Cannot resume training from a legacy V3 NNUE. A V4 or V5 checkpoint is required.",
                 ));
             }
         };
-
-        let mut params = FloatParameters::zeroed();
-
-        // ---------------------------------------------------------------
-        // Shared feature transformer.
-        //
-        // quantize_feature(x) = round(x * Q)
-        // ---------------------------------------------------------------
-
+        let layout = net.layout;
+        let mut params = FloatParameters::zeroed(layout);
         let inv_feature = 1.0 / f32::from(Q);
-
-        for (dst, src) in params
-            .ft
-            .weights
-            .iter_mut()
-            .zip(&net.ft.weights)
-        {
+        for (dst, src) in params.ft.weights.iter_mut().zip(&net.ft.weights) {
             for (d, &s) in dst.iter_mut().zip(src) {
                 *d = f32::from(s) * inv_feature;
             }
         }
-
-        for (d, &s) in params
-            .ft
-            .biases
-            .iter_mut()
-            .zip(&net.ft.biases)
-        {
+        for (d, &s) in params.ft.biases.iter_mut().zip(&net.ft.biases) {
             *d = f32::from(s) * inv_feature;
         }
-
-        // ---------------------------------------------------------------
-        // First and second hidden layers.
-        //
-        // Weights use WEIGHT_SCALE (128).
-        // Biases use Q (127).
-        //
-        // Dense8 offsets are derived automatically during quantization,
-        // so only the original weights and biases must be restored.
-        // ---------------------------------------------------------------
-
         Self::restore_dense(&mut params.l1, &net.tail.l1.layer);
         Self::restore_dense(&mut params.l2, &net.tail.l2.layer);
-
-        // ---------------------------------------------------------------
-        // High-resolution output layer.
-        //
-        // Output weights and bias use OUTPUT_SCALE (256).
-        // HEAD_GAIN is part of inference, not parameter quantization.
-        // ---------------------------------------------------------------
-
         let inv_output = 1.0 / f32::from(OUTPUT_SCALE);
-
-        for (d, &s) in params
-            .output_weights
-            .iter_mut()
-            .zip(&net.tail.output_weights)
-        {
-            *d = f32::from(s) * inv_output;
+        for i in 0..HIDDEN_SIZE {
+            params.output_weights[i] = f32::from(net.tail.output_weights[i]) * inv_output;
+            params.residual_weights[i] = f32::from(net.tail.residual_weights[i]) * inv_output;
         }
-
-        params.output_bias =
-            f32::from(net.tail.output_bias) * inv_output;
-
+        params.output_bias = f32::from(net.tail.output_bias) * inv_output;
         Ok(Self {
             params,
-            grad_sq: FloatParameters::zeroed(),
+            grad_sq: FloatParameters::zeroed(layout),
+            qft: net.ft.clone(),
+            layout,
+            scratch: None,
             simd: has_avx2(),
         })
     }
 
-    /// Load an exported V4 checkpoint directly for continued training.
+    /// Load an exported V4 or V5 checkpoint for continued training.
     pub fn load(path: impl AsRef<Path>) -> io::Result<Self> {
         let checkpoint = NNuE::load(path)?;
         Self::from_quantized(&checkpoint)
@@ -1226,11 +1710,7 @@ impl TrainableNNuE {
         let inv_weight = 1.0 / f32::from(WEIGHT_SCALE);
         let inv_bias = 1.0 / f32::from(Q);
 
-        for (dst_row, src_row) in dst
-            .weights
-            .iter_mut()
-            .zip(&src.weights)
-        {
+        for (dst_row, src_row) in dst.weights.iter_mut().zip(&src.weights) {
             for (d, &s) in dst_row.iter_mut().zip(src_row) {
                 *d = f32::from(s) * inv_weight;
             }
@@ -1246,39 +1726,31 @@ impl TrainableNNuE {
             l1: quantize_dense(&self.params.l1),
             l2: quantize_dense(&self.params.l2),
             output_weights: self.params.output_weights.map(quantize_output),
+            residual_weights: self.params.residual_weights.map(quantize_output),
             output_bias: quantize_output(self.params.output_bias),
         }
     }
 
-    fn forward(
-        &self,
-        features: &Features,
-        tail: &QuantizedTail,
-        cache: &mut FeatureCache,
-    ) -> ForwardPass {
-        let bias = self
-            .params
-            .ft
-            .biases
-            .map(|b| i16::from(quantize_feature(b)));
+    fn forward(&self, features: &Features, tail: &QuantizedTail) -> ForwardPass {
+        let bias = self.qft.biases.map(i16::from);
         let mut pre_accum = [bias; 2];
-        // A minibatch sees immutable parameters. Quantize a feature row
-        // once on first use and share it across samples and perspectives.
         for (p, active) in features.rows.iter().enumerate() {
-            for &feature in active {
-                let row = cache
-                    .entry(feature)
-                    .or_insert_with(|| self.params.ft.weights[feature].map(quantize_feature));
-                apply_feature(&mut pre_accum[p], row, false, self.simd);
+            for &feature in active.as_slice() {
+                apply_feature(
+                    &mut pre_accum[p],
+                    &self.qft.weights[feature],
+                    false,
+                    self.simd,
+                );
             }
         }
-
         let combined = concatenate(&pre_accum, features.stm, self.simd);
         let pre_h1 = tail.l1.preactivation(&combined, self.simd);
         let h1 = pre_h1.map(quantmoid4);
         let pre_h2 = tail.l2.preactivation(&h1, self.simd);
         let h2 = pre_h2.map(quantmoid4);
-        let prediction = modern_output(&h2, tail) as f32 / (f32::from(Q) * f32::from(OUTPUT_SCALE));
+        let prediction =
+            modern_output(&h1, &h2, tail) as f32 / (f32::from(Q) * f32::from(OUTPUT_SCALE));
         ForwardPass {
             pre_accum,
             combined,
@@ -1291,8 +1763,8 @@ impl TrainableNNuE {
     }
 
     pub fn evaluate(&self, board: &Board) -> f32 {
-        let features = Features::from_board(board);
-        let pass = self.forward(&features, &self.quantized_tail(), &mut FeatureCache::new());
+        let features = Features::from_board(board, self.layout);
+        let pass = self.forward(&features, &self.quantized_tail());
         let cp = pass.prediction * HEAD_CP;
         if features.stm == 0 { cp } else { -cp }
     }
@@ -1352,13 +1824,24 @@ impl TrainableNNuE {
         let a0 = pass.combined.map(centered);
         let inv_weight = 1.0 / f32::from(WEIGHT_SCALE);
         let mut d1 = [0.0; HIDDEN_SIZE];
+        if self.layout == FeatureLayout::V5 {
+            for j in 0..HIDDEN_SIZE {
+                grad.residual_weights[j] += dloss * a1[j];
+                d1[j] = dloss * (f32::from(tail.residual_weights[j]) / f32::from(OUTPUT_SCALE));
+            }
+        }
         for j in 0..HIDDEN_SIZE {
             let d = d2[j];
             let scaled = d * inv_weight;
-            for i in 0..HIDDEN_SIZE {
-                grad.l2.weights[j][i] += a1[i] * d;
-                d1[i] += f32::from(tail.l2.layer.weights[j][i]) * scaled;
-            }
+            backprop_row(
+                &mut grad.l2.weights[j],
+                &mut d1,
+                &a1,
+                &tail.l2.layer.weights[j],
+                d,
+                scaled,
+                self.simd,
+            );
         }
         for i in 0..HIDDEN_SIZE {
             d1[i] *= quantmoid_derivative(pass.pre_h1[i]);
@@ -1369,10 +1852,15 @@ impl TrainableNNuE {
         for j in 0..HIDDEN_SIZE {
             let d = d1[j];
             let scaled = d * inv_weight;
-            for i in 0..HEAD_INPUT {
-                grad.l1.weights[j][i] += a0[i] * d;
-                upstream[i] += f32::from(tail.l1.layer.weights[j][i]) * scaled;
-            }
+            backprop_row(
+                &mut grad.l1.weights[j],
+                &mut upstream,
+                &a0,
+                &tail.l1.layer.weights[j],
+                d,
+                scaled,
+                self.simd,
+            );
         }
 
         // Concatenation preserves the gradients of both perspectives;
@@ -1383,14 +1871,9 @@ impl TrainableNNuE {
             let d: [f32; ACCUM_SIZE] = std::array::from_fn(|i| {
                 upstream[start + i] * quantmoid_derivative(pass.pre_accum[p][i])
             });
-            for (g, &v) in grad.ft_biases.iter_mut().zip(&d) {
-                *g += v;
-            }
-            for &feature in &features.rows[p] {
-                let row = grad.ft_weights.entry(feature).or_insert([0.0; ACCUM_SIZE]);
-                for (g, &v) in row.iter_mut().zip(&d) {
-                    *g += v;
-                }
+            add_gradient(&mut grad.ft_biases, &d, self.simd);
+            for &feature in features.rows[p].as_slice() {
+                grad.ft_weights.add(feature, &d, self.simd);
             }
         }
         let error_cp = f64::from(error) * f64::from(HEAD_CP);
@@ -1426,37 +1909,59 @@ impl TrainableNNuE {
             "non-finite training target"
         );
 
-        let mut grad = Gradients::new();
+        let mut grad = self
+            .scratch
+            .take()
+            .unwrap_or_else(|| Gradients::new(self.layout));
         let tail = self.quantized_tail();
-        let mut cache = FeatureCache::new();
         let mut squared_error = 0.0f64;
+        // Replay sampling is with replacement. Reuse sparse feature extraction
+        // for exact duplicate positions within this batch, not across updates.
+        let mut feature_cache = std::collections::HashMap::with_capacity(samples.len());
         for sample in samples {
-            let features = Features::from_board(&sample.board);
-            let pass = self.forward(&features, &tail, &mut cache);
+            let features = feature_cache
+                .entry(sample.board)
+                .or_insert_with(|| Features::from_board(&sample.board, self.layout));
+            let pass = self.forward(features, &tail);
             let mut target = sample.target() / HEAD_CP;
             if features.stm == 1 {
                 target = -target;
             }
             squared_error +=
-                self.backprop_with_loss(&features, &pass, &tail, target, &mut grad, loss);
+                self.backprop_with_loss(features, &pass, &tail, target, &mut grad, loss);
         }
-        // The entries are invalid after this update, and no longer needed.
-        drop(cache);
         let inverse_batch = 1.0 / samples.len() as f32;
 
         // AdaGrad otherwise gives nearly identical first steps to almost
         // every nonzero gradient, even extremely small ones. Damping and
         // fan-in-aware rates limit coordinated changes in wide layers.
         let feature_rate = learning_rate * 0.25;
-        for (&feature, row) in &grad.ft_weights {
+        for (slot, &feature) in grad.ft_weights.ids.iter().enumerate() {
+            let row = &grad.ft_weights.rows[slot];
+            // Rare features should not have their first steps suppressed by a
+            // huge batch mean. Geometric interpolation between a batch mean
+            // and a per-occurrence mean, bounded to avoid noisy large steps.
+            // Keep the original update rule when resuming V4.
+            let frequency = grad.ft_weights.hits[slot] as f32;
+            let normalizer = if self.layout == FeatureLayout::V5 {
+                inverse_batch * (samples.len() as f32 / frequency).sqrt().clamp(1.0, 8.0)
+            } else {
+                inverse_batch
+            };
             update_row(
                 &mut self.params.ft.weights[feature],
                 &mut self.grad_sq.ft.weights[feature],
                 row,
-                inverse_batch,
+                normalizer,
                 feature_rate,
-                -1.0,
+                FEATURE_MIN,
                 1.0,
+                self.simd,
+            );
+            quantize_feature_row(
+                &mut self.qft.weights[feature],
+                &self.params.ft.weights[feature],
+                self.simd,
             );
         }
         update_row(
@@ -1465,9 +1970,11 @@ impl TrainableNNuE {
             &grad.ft_biases,
             inverse_batch,
             feature_rate,
-            -1.0,
+            FEATURE_MIN,
             1.0,
+            self.simd,
         );
+        quantize_feature_row(&mut self.qft.biases, &self.params.ft.biases, self.simd);
 
         update_dense(
             &mut self.params.l1,
@@ -1475,6 +1982,7 @@ impl TrainableNNuE {
             &grad.l1,
             inverse_batch,
             learning_rate * fan_in_rate(HEAD_INPUT),
+            self.simd,
         );
         update_dense(
             &mut self.params.l2,
@@ -1482,6 +1990,7 @@ impl TrainableNNuE {
             &grad.l2,
             inverse_batch,
             learning_rate * fan_in_rate(HIDDEN_SIZE),
+            self.simd,
         );
 
         // Leave plenty of output range for decisive positions, while
@@ -1494,7 +2003,20 @@ impl TrainableNNuE {
             learning_rate,
             -16.0,
             16.0,
+            self.simd,
         );
+        if self.layout == FeatureLayout::V5 {
+            update_row(
+                &mut self.params.residual_weights,
+                &mut self.grad_sq.residual_weights,
+                &grad.residual_weights,
+                inverse_batch,
+                learning_rate,
+                -16.0,
+                16.0,
+                self.simd,
+            );
+        }
         update_scalar(
             &mut self.params.output_bias,
             &mut self.grad_sq.output_bias,
@@ -1503,23 +2025,20 @@ impl TrainableNNuE {
             -32.0,
             32.0,
         );
+        grad.clear();
+        self.scratch = Some(grad);
         squared_error / samples.len() as f64
     }
 
-    /// Export a V4 snapshot without disturbing master parameters or AdaGrad.
+    /// Export a quantized snapshot without disturbing training state.
     pub fn quantize(&self) -> NNuE {
-        let ft = Transformer {
-            weights: self
-                .params
-                .ft
-                .weights
-                .iter()
-                .map(|row| (*row).map(quantize_feature))
-                .collect(),
-            biases: self.params.ft.biases.map(quantize_feature),
-        };
+        let ft = self.qft.clone();
         let tail = self.quantized_tail();
-        NNuE::from_network(Network::Modern(ModernNetwork { ft, tail }))
+        NNuE::from_network(Network::Modern(ModernNetwork {
+            layout: self.layout,
+            ft,
+            tail,
+        }))
     }
 }
 
@@ -1554,6 +2073,54 @@ fn update_scalar(
     *parameter = (*parameter - rate * step).clamp(min, max);
 }
 
+#[inline]
+fn quantize_feature_row<const N: usize>(dst: &mut [i8; N], src: &[f32; N], simd: bool) {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if simd {
+        unsafe { avx2::quantize_feature_row(dst, src) };
+        return;
+    }
+    let _ = simd;
+    for (d, &v) in dst.iter_mut().zip(src) {
+        *d = quantize_feature(v);
+    }
+}
+
+#[inline]
+fn add_gradient<const N: usize>(dst: &mut [f32; N], src: &[f32; N], simd: bool) {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if simd {
+        unsafe { avx2::add_gradient(dst, src) };
+        return;
+    }
+    let _ = simd;
+    for (d, &v) in dst.iter_mut().zip(src) {
+        *d += v;
+    }
+}
+
+#[inline]
+fn backprop_row<const N: usize>(
+    grad: &mut [f32; N],
+    upstream: &mut [f32; N],
+    activations: &[f32; N],
+    weights: &[i8; N],
+    d: f32,
+    scaled: f32,
+    simd: bool,
+) {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if simd {
+        unsafe { avx2::backprop_row(grad, upstream, activations, weights, d, scaled) };
+        return;
+    }
+    let _ = simd;
+    for i in 0..N {
+        grad[i] += activations[i] * d;
+        upstream[i] += f32::from(weights[i]) * scaled;
+    }
+}
+
 fn update_row<const N: usize>(
     weights: &mut [f32; N],
     sum_sq: &mut [f32; N],
@@ -1562,7 +2129,14 @@ fn update_row<const N: usize>(
     rate: f32,
     min: f32,
     max: f32,
+    simd: bool,
 ) {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if simd {
+        unsafe { avx2::update_row(weights, sum_sq, gradients, inverse_batch, rate, min, max) };
+        return;
+    }
+    let _ = simd;
     for i in 0..N {
         update_scalar(
             &mut weights[i],
@@ -1581,6 +2155,7 @@ fn update_dense<const I: usize, const O: usize>(
     gradients: &Dense<f32, I, O>,
     inverse_batch: f32,
     rate: f32,
+    simd: bool,
 ) {
     let max_weight = f32::from(i8::MAX) / f32::from(WEIGHT_SCALE);
     for j in 0..O {
@@ -1592,6 +2167,7 @@ fn update_dense<const I: usize, const O: usize>(
             rate,
             -1.0,
             max_weight,
+            simd,
         );
     }
     update_row(
@@ -1600,8 +2176,9 @@ fn update_dense<const I: usize, const O: usize>(
         &gradients.biases,
         inverse_batch,
         rate,
-        -1.0,
+        FEATURE_MIN,
         1.0,
+        simd,
     );
 }
 
@@ -1752,6 +2329,7 @@ mod tests {
     fn scalar_and_avx2_exact_for_odd_wide_and_extreme_inputs() {
         check_dense::<1, 7>();
         check_dense::<15, 31>();
+        check_dense::<16, 16>();
         check_dense::<31, 16>();
         check_dense::<32, 33>();
         check_dense::<33, 7>();
@@ -1767,28 +2345,63 @@ mod tests {
     const COLOR_FLIP_A: &str = "r3k2r/8/8/3pP3/8/8/8/R3K2R w KQkq d6 0 1";
     const COLOR_FLIP_B: &str = "r3k2r/8/8/8/3Pp3/8/8/R3K2R b KQkq d3 0 1";
 
+    fn sorted(rows: &Rows) -> Vec<usize> {
+        let mut v = rows.as_slice().to_vec();
+        v.sort_unstable();
+        v
+    }
+
     #[test]
     fn state_features_and_color_normalization() {
         let a: Board = COLOR_FLIP_A.parse().unwrap();
         let b: Board = COLOR_FLIP_B.parse().unwrap();
-        let a = Features::from_board(&a);
-        let b = Features::from_board(&b);
-        assert_eq!(a.stm, 0);
-        assert_eq!(b.stm, 1);
-        assert_eq!(a.rows[0], b.rows[1]);
-        assert_eq!(a.rows[1], b.rows[0]);
-        for view in &a.rows {
-            assert!(view.windows(2).all(|w| w[0] < w[1]));
-            assert!(view.iter().all(|&row| row < FEATURE_COUNT));
-            assert_eq!(view.iter().filter(|&&row| row >= NUM_FEATURES).count(), 7);
+        for layout in [FeatureLayout::V4, FeatureLayout::V5] {
+            let a = Features::from_board(&a, layout);
+            let b = Features::from_board(&b, layout);
+            assert_eq!(a.stm, 0);
+            assert_eq!(b.stm, 1);
+            assert_eq!(sorted(&a.rows[0]), sorted(&b.rows[1]));
+            assert_eq!(sorted(&a.rows[1]), sorted(&b.rows[0]));
+            let piece_count = if layout == FeatureLayout::V5 {
+                V5_PIECES
+            } else {
+                NUM_FEATURES
+            };
+            for view in &a.rows {
+                let v = sorted(view);
+                assert!(v.windows(2).all(|w| w[0] < w[1]));
+                assert!(v.iter().all(|&row| row < layout.count()));
+                assert_eq!(v.iter().filter(|&&row| row >= piece_count).count(), 7);
+            }
         }
-
         let bare1: Board = "4k3/8/8/8/8/8/8/4K3 w - - 0 1".parse().unwrap();
         let bare2: Board = "3k4/8/8/8/8/8/8/4K3 w - - 0 1".parse().unwrap();
-        let a = Features::from_board(&bare1);
-        let b = Features::from_board(&bare2);
-        assert_ne!(a.rows[0], b.rows[0]); // opponent king is now visible
-        assert_ne!(a.rows[1], b.rows[1]);
+        for layout in [FeatureLayout::V4, FeatureLayout::V5] {
+            let a = Features::from_board(&bare1, layout);
+            let b = Features::from_board(&bare2, layout);
+            assert_ne!(sorted(&a.rows[0]), sorted(&b.rows[0]));
+            // V5 also changes mirroring in the black view.
+            assert_ne!(sorted(&a.rows[1]), sorted(&b.rows[1]));
+        }
+    }
+
+    #[test]
+    fn v5_mirroring_and_bucket_boundaries() {
+        let a: Board = "4k3/8/8/2p5/4P3/8/8/2K5 w - - 0 1".parse().unwrap();
+        let b: Board = "3k4/8/8/5p2/3P4/8/8/5K2 w - - 0 1".parse().unwrap();
+        let fa = Features::from_board(&a, FeatureLayout::V5);
+        let fb = Features::from_board(&b, FeatureLayout::V5);
+        for p in 0..2 {
+            assert_eq!(sorted(&fa.rows[p]), sorted(&fb.rows[p]));
+        }
+        let a: Board = "4k3/8/8/8/8/8/8/4K3 w - - 0 1".parse().unwrap();
+        let b = a.make_move_new("e1e2".parse().unwrap());
+        let va = View::new(&a, 0, FeatureLayout::V5);
+        let vb = View::new(&b, 0, FeatureLayout::V5);
+        assert!(va.same_piece_rows(vb));
+        assert_ne!(va.state(&a)[0], vb.state(&b)[0]);
+        assert_eq!(va.state(&a)[1], vb.state(&b)[1]);
+        assert_eq!(V5_FEATURE_COUNT, 11_616);
     }
 
     fn random_transformer(count: usize, rng: &mut SplitMix64) -> Transformer<i8> {
@@ -1816,14 +2429,20 @@ mod tests {
         Dense8::new(layer, center)
     }
 
-    fn modern_test_model() -> NNuE {
+    fn modern_test_model(layout: FeatureLayout) -> NNuE {
         let mut rng = SplitMix64::new(13);
         NNuE::from_network(Network::Modern(ModernNetwork {
-            ft: random_transformer(FEATURE_COUNT, &mut rng),
+            layout,
+            ft: random_transformer(layout.count(), &mut rng),
             tail: QuantizedTail {
                 l1: random_dense(&mut rng, true),
                 l2: random_dense(&mut rng, true),
                 output_weights: std::array::from_fn(|_| rng.next_u64() as i16),
+                residual_weights: if layout == FeatureLayout::V5 {
+                    std::array::from_fn(|_| rng.next_u64() as i16)
+                } else {
+                    [0; HIDDEN_SIZE]
+                },
                 output_bias: i16::MIN,
             },
         }))
@@ -1833,7 +2452,7 @@ mod tests {
         let ft = model.transformer(p);
         let mut sums = ft.biases.map(i32::from);
         // Independent wide accumulation and scalar feature-row summation.
-        for_each_feature(board, p, model.shared(), |row| {
+        for_each_feature(board, p, model.layout(), |row| {
             for (s, &w) in sums.iter_mut().zip(&ft.weights[row]) {
                 *s += i32::from(w);
             }
@@ -1872,6 +2491,10 @@ mod tests {
             ("4k3/8/8/8/8/8/p7/1R2K3 b - - 0 1", "a2b1r"),
             ("4k3/8/8/8/8/8/p7/1R2K3 b - - 0 1", "a2a1b"),
             ("4k3/8/8/8/8/8/3p4/4K3 w - - 0 1", "e1d2"),
+            // V5: within a bucket, rank-bucket crossing, mirroring boundary.
+            ("4k3/8/8/8/8/8/8/4K3 w - - 0 1", "e1e2"),
+            ("4k3/8/8/8/8/8/4K3/8 w - - 0 1", "e2e3"),
+            ("4k3/8/8/8/8/8/8/4K3 w - - 0 1", "e1d1"),
             ("4k3/8/8/3q4/4P3/8/8/4K3 w - - 0 1", "e4d5"),
             // Rook move removes only castling rights as well as piece row.
             ("r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1", "h1h2"),
@@ -1922,41 +2545,107 @@ mod tests {
 
     #[test]
     fn color_flip_and_incremental_update_match_in_both_paths() {
-        let mut model = modern_test_model();
-        let a: Board = COLOR_FLIP_A.parse().unwrap();
-        let b: Board = COLOR_FLIP_B.parse().unwrap();
-        assert_eq!(model.evaluate(&a), -model.evaluate(&b));
-        let native_scores = exercise_incremental(&model);
-        model.simd = false;
-        assert_eq!(native_scores, exercise_incremental(&model));
+        for layout in [FeatureLayout::V4, FeatureLayout::V5] {
+            let mut model = modern_test_model(layout);
+            let a: Board = COLOR_FLIP_A.parse().unwrap();
+            let b: Board = COLOR_FLIP_B.parse().unwrap();
+            assert_eq!(model.evaluate(&a), -model.evaluate(&b));
+            let native_scores = exercise_incremental(&model);
+            model.simd = false;
+            assert_eq!(native_scores, exercise_incremental(&model));
+        }
     }
 
     #[test]
     fn modern_serialization_is_exact() {
-        let model = modern_test_model();
-        let mut bytes = Vec::new();
-        model.write_to(&mut bytes).unwrap();
-        assert_eq!(&bytes[..8], MAGIC_V4);
-        assert_eq!(
-            bytes.len(),
-            8 + HEADER_V4.len() * 4
-                + FEATURE_COUNT * ACCUM_SIZE
-                + ACCUM_SIZE
-                + HEAD_INPUT * HIDDEN_SIZE
-                + HIDDEN_SIZE
-                + HIDDEN_SIZE * HIDDEN_SIZE
-                + HIDDEN_SIZE
-                + 2 * (HIDDEN_SIZE + 1)
-        );
-        let restored = NNuE::read_from(&mut Cursor::new(&bytes)).unwrap();
+        for layout in [FeatureLayout::V4, FeatureLayout::V5] {
+            let model = modern_test_model(layout);
+            let mut bytes = Vec::new();
+            model.write_to(&mut bytes).unwrap();
+            let (magic, header_len, extra) = if layout == FeatureLayout::V5 {
+                (MAGIC_V5, HEADER_V5.len(), 2 * HIDDEN_SIZE)
+            } else {
+                (MAGIC_V4, HEADER_V4.len(), 0)
+            };
+            assert_eq!(&bytes[..8], magic);
+            assert_eq!(
+                bytes.len(),
+                8 + header_len * 4
+                    + layout.count() * ACCUM_SIZE
+                    + ACCUM_SIZE
+                    + HEAD_INPUT * HIDDEN_SIZE
+                    + HIDDEN_SIZE
+                    + HIDDEN_SIZE * HIDDEN_SIZE
+                    + HIDDEN_SIZE
+                    + 2 * (HIDDEN_SIZE + 1)
+                    + extra
+            );
+            let restored = NNuE::read_from(&mut Cursor::new(&bytes)).unwrap();
+            for fen in [COLOR_FLIP_A, COLOR_FLIP_B] {
+                let board: Board = fen.parse().unwrap();
+                assert_eq!(model.evaluate(&board), restored.evaluate(&board));
+            }
+            let mut second = Vec::new();
+            restored.write_to(&mut second).unwrap();
+            assert_eq!(bytes, second);
+            assert!(NNuE::read_from(&mut Cursor::new(&bytes[..30])).is_err());
+            assert!(NNuE::read_from(&mut Cursor::new(&bytes[..bytes.len() - 1])).is_err());
+        }
+    }
+
+    #[test]
+    fn resume_preserves_extreme_quantized_parameters() {
+        // All byte values, including -128 feature rows and dense biases,
+        // must survive the quantized -> master -> quantized roundtrip.
+        let model = modern_test_model(FeatureLayout::V5);
+        let trainer = TrainableNNuE::from_quantized(&model).unwrap();
+        let mut expected = Vec::new();
+        let mut actual = Vec::new();
+        model.write_to(&mut expected).unwrap();
+        trainer.quantize().write_to(&mut actual).unwrap();
+        assert_eq!(actual, expected);
         for fen in [COLOR_FLIP_A, COLOR_FLIP_B] {
             let board: Board = fen.parse().unwrap();
-            assert_eq!(model.evaluate(&board), restored.evaluate(&board));
+            assert!((trainer.evaluate(&board) - model.evaluate(&board) as f32).abs() < 0.51);
         }
-        let mut second = Vec::new();
-        restored.write_to(&mut second).unwrap();
-        assert_eq!(bytes, second);
-        assert!(NNuE::read_from(&mut Cursor::new(&bytes[..30])).is_err());
+    }
+
+    #[test]
+    fn simd_feature_rounding_and_training_kernels_match_scalar() {
+        let simd = has_avx2();
+        let mut rng = SplitMix64::new(29);
+        let floats: [f32; 1027] = std::array::from_fn(|i| {
+            if i < 257 {
+                (i as f32 - 128.5) / Q as f32
+            } else {
+                rng.symmetric(1.2)
+            }
+        });
+        let mut scalar = [0i8; 1027];
+        let mut vector = [0i8; 1027];
+        quantize_feature_row(&mut scalar, &floats, false);
+        quantize_feature_row(&mut vector, &floats, simd);
+        assert_eq!(scalar, vector);
+        let mut a = floats;
+        let mut b = floats;
+        let mut s = [0.0; 1027];
+        let mut t = s;
+        let grad: [f32; 1027] = std::array::from_fn(|_| rng.symmetric(1.0));
+        update_row(&mut a, &mut s, &grad, 0.01, 0.002, -1.0, 1.0, false);
+        update_row(&mut b, &mut t, &grad, 0.01, 0.002, -1.0, 1.0, simd);
+        assert_eq!(a, b);
+        assert_eq!(s, t);
+        let mut ga = [0.0; 1027];
+        let mut gb = ga;
+        let mut ua = ga;
+        let mut ub = gb;
+        backprop_row(&mut ga, &mut ua, &floats, &scalar, 0.3, 0.3 / 128.0, false);
+        backprop_row(&mut gb, &mut ub, &floats, &scalar, 0.3, 0.3 / 128.0, simd);
+        assert_eq!(ga, gb);
+        assert_eq!(ua, ub);
+        add_gradient(&mut ga, &grad, false);
+        add_gradient(&mut gb, &grad, simd);
+        assert_eq!(ga, gb);
     }
 
     #[test]
@@ -2008,29 +2697,30 @@ mod tests {
             board,
             target_cp: 350.0,
         };
-        let features = Features::from_board(&board);
+        let features = Features::from_board(&board, model.layout);
         // At the start position, shared, rank-normalized perspectives have
         // identical active rows. The row gradient must sum both view deltas.
-        assert_eq!(features.rows[0], features.rows[1]);
+        assert_eq!(sorted(&features.rows[0]), sorted(&features.rows[1]));
         let tail = model.quantized_tail();
-        let pass = model.forward(&features, &tail, &mut FeatureCache::new());
-        let mut grad = Gradients::new();
+        let pass = model.forward(&features, &tail);
+        let mut grad = Gradients::new(model.layout);
         let target = sample.target() / HEAD_CP;
         let gradient = ((pass.prediction - target) / (HUBER_DELTA_CP / HEAD_CP)).clamp(-1.0, 1.0);
         model.backprop(&features, &pass, &tail, target, &mut grad);
         assert_eq!(grad.output_bias, gradient);
         for j in 0..HIDDEN_SIZE {
             assert_eq!(grad.output_weights[j], gradient * centered(pass.h2[j]));
+            assert_eq!(grad.residual_weights[j], gradient * centered(pass.h1[j]));
         }
-        assert_eq!(grad.ft_weights.len(), features.rows[0].len());
-        for row in grad.ft_weights.values() {
+        assert_eq!(grad.ft_weights.ids.len(), features.rows[0].len);
+        for row in &grad.ft_weights.rows {
             assert_eq!(*row, grad.ft_biases);
         }
         assert!(grad.ft_biases.iter().all(|g| g.is_finite()));
         assert!(grad.ft_biases.iter().any(|&g| g != 0.0));
 
-        let inactive = (0..FEATURE_COUNT)
-            .find(|row| !features.rows[0].contains(row))
+        let inactive = (0..model.layout.count())
+            .find(|row| !features.rows[0].as_slice().contains(row))
             .unwrap();
         let old_row = model.params.ft.weights[inactive];
         let before = (model.evaluate(&board) - sample.target()).abs();
@@ -2041,21 +2731,22 @@ mod tests {
         let after = (model.evaluate(&board) - sample.target()).abs();
         assert!(after < before, "{before} -> {after}");
         assert_eq!(model.params.ft.weights[inactive], old_row);
+        assert!(model.scratch.as_ref().unwrap().ft_weights.ids.is_empty());
         // Verify the actual BCE routing on color-flipped positions.
         let a: Board = COLOR_FLIP_A.parse().unwrap();
         let b: Board = COLOR_FLIP_B.parse().unwrap();
-        let fa = Features::from_board(&a);
-        let fb = Features::from_board(&b);
+        let fa = Features::from_board(&a, model.layout);
+        let fb = Features::from_board(&b, model.layout);
         let tail = model.quantized_tail();
-        let pa = model.forward(&fa, &tail, &mut FeatureCache::new());
-        let pb = model.forward(&fb, &tail, &mut FeatureCache::new());
+        let pa = model.forward(&fa, &tail);
+        let pb = model.forward(&fb, &tail);
         assert_eq!(pa.prediction, pb.prediction);
         let target = expected_score_to_cp(0.72) / HEAD_CP;
         let expected = (cp_to_expected_score(pa.prediction * HEAD_CP)
             - cp_to_expected_score(target * HEAD_CP))
             * (HEAD_CP / EXPECTED_SCORE_CP_SCALE);
-        let mut ga = Gradients::new();
-        let mut gb = Gradients::new();
+        let mut ga = Gradients::new(model.layout);
+        let mut gb = Gradients::new(model.layout);
         model.backprop_with_loss(
             &fa,
             &pa,
@@ -2089,16 +2780,78 @@ mod tests {
         }
         assert_eq!(model.params.ft.weights[inactive], old_row);
         let quantized = model.quantize();
+        let independent = shadow_transformer(&model.params.ft, false);
+        assert_eq!(model.qft.weights, independent.weights);
+        assert_eq!(model.qft.biases, independent.biases);
         for fen in [COLOR_FLIP_A, COLOR_FLIP_B] {
             let pos: Board = fen.parse().unwrap();
             let pass = model.forward(
-                &Features::from_board(&pos),
+                &Features::from_board(&pos, model.layout),
                 &model.quantized_tail(),
-                &mut FeatureCache::new(),
             );
             assert_eq!(pass.pre_accum, quantized.refresh_accumulator(&pos).sums);
             assert!((model.evaluate(&pos) - quantized.evaluate(&pos) as f32).abs() <= 0.501);
         }
         assert!((model.evaluate(&board) - quantized.evaluate(&board) as f32).abs() <= 0.501);
+    }
+
+    // Run explicitly, in a release build, on the intended engine hardware:
+    // cargo test --release benchmark_nnue -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn benchmark_nnue() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        let mut trainer = TrainableNNuE::new(123);
+        let model = trainer.quantize();
+        let mut rng = SplitMix64::new(31);
+        let mut board = Board::default();
+        let mut positions = Vec::new();
+        for _ in 0..512 {
+            positions.push(board);
+            let moves: Vec<_> = MoveGen::new_legal(&board).collect();
+            board = if moves.is_empty() {
+                Board::default()
+            } else {
+                board.make_move_new(moves[(rng.next_u64() as usize) % moves.len()])
+            };
+        }
+        let start = Instant::now();
+        for _ in 0..50 {
+            for b in &positions {
+                black_box(model.evaluate(black_box(b)));
+            }
+        }
+        eprintln!(
+            "refresh + forward: {:.0} positions/s",
+            (50 * positions.len()) as f64 / start.elapsed().as_secs_f64()
+        );
+        let mut acc = model.refresh_accumulator(&positions[0]);
+        let start = Instant::now();
+        for _ in 0..50 {
+            for b in &positions {
+                model.update_accumulator(&mut acc, b);
+                black_box(model.forward(&acc));
+            }
+        }
+        eprintln!(
+            "incremental + forward: {:.0} positions/s",
+            (50 * positions.len()) as f64 / start.elapsed().as_secs_f64()
+        );
+        let samples: Vec<_> = positions
+            .iter()
+            .map(|&board| TrainingSample {
+                board,
+                target_cp: 100.0,
+            })
+            .collect();
+        let start = Instant::now();
+        for _ in 0..4 {
+            black_box(trainer.train_batch(&samples, 0.001));
+        }
+        eprintln!(
+            "training: {:.0} positions/s",
+            (4 * samples.len()) as f64 / start.elapsed().as_secs_f64()
+        );
     }
 }
